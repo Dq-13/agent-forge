@@ -1,0 +1,99 @@
+# ==========================================================================
+#  agent-forge 配置
+#
+#  ⚠️ 带 ${} 的三项必须通过环境变量注入，本文件不得出现任何真实凭据。
+#     环境变量在 IDEA 的 Run Configuration → Environment variables 里配。
+#
+#  ⚠️ 为什么 ${DB_PASSWORD} 后面不写 ":默认值"
+#     写了默认值等于凭据仍然明文存在于仓库中，环境变量就白设了。
+#     不写默认值，未配置时启动会直接报 Could not resolve placeholder 'DB_PASSWORD'，
+#     让配置问题在第一秒暴露，而不是静默地用错误凭据去连数据库。
+# ==========================================================================
+
+server:
+  port: 8081            # ⚠️ smart-library 占用 8080，这里错开以便两个项目同时启动对照
+
+spring:
+  application:
+    name: agent-forge
+
+  # ---------------- 本地凭据自动加载 ----------------
+  # 从项目根目录的 .env 文件读取 DB_PASSWORD / JWT_SECRET 等真实值，
+  # 这样既不用把密钥写进本文件，也不用依赖 IDEA 的 Run Configuration 界面。
+  #
+  # optional: 前缀表示「文件不存在也不报错」—— 新克隆项目的人没建 .env
+  #           也能正常编译启动（只是启动时会提示缺少 DB_PASSWORD）。
+  # [.properties] 是告诉 Spring 按 properties 格式解析它（.env 不是标准扩展名）。
+  #
+  # ⚠️ .env 已在 .gitignore 中忽略，绝不能提交。
+  config:
+    import: optional:file:.env[.properties]
+
+  # ---------------- 数据源 ----------------
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://localhost:3306/agentforge?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    # ⚠️ 最小权限账号：只对 agentforge 库有 DML 权限，无 DDL 权限
+    username: ${DB_USERNAME:agentforge_app}
+    # ⚠️ 不给默认值，必须通过环境变量注入
+    password: ${DB_PASSWORD}
+
+  # ---------------- Redis（第 2 步做登出黑名单时会真正用到） ----------------
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 3s
+
+# ---------------- MyBatis-Plus ----------------
+mybatis-plus:
+  configuration:
+    # 数据库下划线字段 → Java 驼峰属性（create_time → createTime）
+    map-underscore-to-camel-case: true
+    # 开发期打印 SQL。用 Slf4jImpl 走日志系统，不要用 StdOutImpl 直接打 stdout
+    log-impl: org.apache.ibatis.logging.slf4j.Slf4jImpl
+  global-config:
+    db-config:
+      id-type: auto
+      # 逻辑删除全局配置：实体类中标注 @TableLogic 的字段使用该规则
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+
+# ---------------- JWT ----------------
+jwt:
+  # ⚠️ 绝不提供默认值。留一个固定的默认密钥 = 任何人 clone 仓库即可签发 role=admin 的 token。
+  #    生成方式（PowerShell）：
+  #      -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Max 256) })
+  secret: ${JWT_SECRET}
+  # 2 小时。JWT 无状态，期间权限变更不会立即生效，且 token 泄露后有可用窗口。
+  # 第 2 步用 Redis 黑名单补上主动失效能力。
+  expiration: ${JWT_EXPIRATION:7200000}
+
+# ---------------- 接口文档 ----------------
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+  api-docs:
+    path: /v3/api-docs
+
+# ---------------- 日志 ----------------
+#
+# ⚠️ 为什么必须配滚动策略（rollingpolicy）：
+#    不配的话 logs/app.log 会【无限增长】—— 长期运行的服务几天就能把磁盘写满，
+#    磁盘满之后应用会直接崩（无法写日志、无法写临时文件）。
+#    本地开发往往跑几小时就关了，所以这个问题在开发环境永远暴露不出来。
+logging:
+  level:
+    root: info
+    com.agentforge: debug
+  file:
+    name: logs/app.log
+  logback:
+    rollingpolicy:
+      # 单个日志文件最大 10MB，超过就切新文件
+      max-file-size: 10MB
+      # 最多保留 7 个历史文件（按天/按大小滚动后保留的数量）
+      max-history: 7
+      # 所有日志文件的总大小上限，超过就删最旧的
+      total-size-cap: 1GB

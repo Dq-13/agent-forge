@@ -1,0 +1,167 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.2.5</version>
+        <relativePath/> <!-- lookup parent from repository -->
+    </parent>
+    <!--
+    Maven 仓库配置。
+    central 提供绝大多数依赖；spring-milestones 是给 Spring AI 里程碑版用的
+    （第 2 步引入 Spring AI 时才真正用到，现在先配好）。
+-->
+    <repositories>
+        <repository>
+            <id>central</id>
+            <url>https://repo1.maven.org/maven2</url>
+            <snapshots><enabled>false</enabled></snapshots>
+        </repository>
+        <repository>
+            <id>spring-milestones</id>
+            <name>Spring Milestones</name>
+            <url>https://repo.spring.io/milestone</url>
+            <snapshots><enabled>false</enabled></snapshots>
+        </repository>
+    </repositories>
+
+    <groupId>com.agentforge</groupId>
+
+    <artifactId>agent-forge</artifactId>
+
+    <version>0.0.1-SNAPSHOT</version>
+
+    <name>agent-forge</name>
+
+    <description>agent-forge</description>
+
+    <properties>
+        <java.version>17</java.version>
+        <mybatis-plus.version>3.5.8</mybatis-plus.version>
+        <jjwt.version>0.12.5</jjwt.version>
+        <springdoc.version>2.5.0</springdoc.version>
+    </properties>
+
+    <dependencies>
+        <!-- ==================== Web ==================== -->
+        <!-- ⚠️ Boot 3 里叫 spring-boot-starter-web，不是 spring-boot-starter-webmvc -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+
+        <!-- ==================== 参数校验 ==================== -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+
+        <!-- ==================== 安全 ==================== -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security</artifactId>
+        </dependency>
+
+        <!-- ==================== Redis ==================== -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+
+        <!-- ==================== 数据库驱动 ==================== -->
+        <dependency>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- ==================== 代码简化 ==================== -->
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <!-- ==================== 数据持久化 ==================== -->
+        <!--
+            ⚠️ 必须是 mybatis-plus-spring-boot3-starter
+               不能写 mybatis-plus-boot-starter（那是给 Spring Boot 2 的）
+        -->
+        <dependency>
+            <groupId>com.baomidou</groupId>
+            <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
+            <version>${mybatis-plus.version}</version>
+        </dependency>
+
+        <!-- ==================== JWT ==================== -->
+        <!--
+            JJWT 拆成三个 artifact：
+              jjwt-api      编译期用（你的代码 import 的接口）
+              jjwt-impl     运行期实现（scope=runtime）
+              jjwt-jackson  运行期 JSON 序列化（scope=runtime）
+            ⚠️ 三个都要，少一个就在运行时报 ClassNotFoundException
+        -->
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-api</artifactId>
+            <version>${jjwt.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-impl</artifactId>
+            <version>${jjwt.version}</version>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-jackson</artifactId>
+            <version>${jjwt.version}</version>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- ==================== 接口文档（Swagger UI） ==================== -->
+        <dependency>
+            <groupId>org.springdoc</groupId>
+            <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+            <version>${springdoc.version}</version>
+        </dependency>
+
+        <!-- ==================== 测试 ==================== -->
+        <!-- ⚠️ Boot 3 里测试只有这两个，没有 -webmvc-test / -data-redis-test 那些 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+            <!--
+                注意：这里【不要】再配 maven-compiler-plugin 的 annotationProcessorPaths。
+                向导生成时带了一段：
+                    <annotationProcessorPaths>
+                        <path><groupId>org.projectlombok</groupId>
+                        <artifactId>lombok</artifactId></path>   ← 没有 version
+                    </annotationProcessorPaths>
+                那段只在 Spring Boot 4.x 下能工作（Boot 4 的 parent 对 lombok 做了版本管理）。
+                换成 Boot 3.2.5 后会直接编译失败：
+                    Resolution of annotationProcessorPath dependencies failed:
+                    version can neither be null, empty nor blank
+                Boot 3.x 的 maven-compiler-plugin 3.11.0 默认会扫描 classpath 上的注解处理器，
+                项目里已经有 lombok 依赖，所以不需要显式声明。
+            -->
+        </plugins>
+    </build>
+
+</project>
