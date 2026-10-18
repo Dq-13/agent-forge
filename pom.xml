@@ -5,27 +5,25 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>3.2.5</version>
+        <!--
+            ⚠️ 为什么是 3.5.15 而不是 3.2.5：
+
+            Spring AI 1.1.8 的 starter（spring-ai-starter-model-deepseek）在自己的 POM 里
+            硬依赖 spring-boot-starter 3.5.15。而本项目的 parent 也在管理 spring-boot-starter
+            的版本，且 parent 的 dependencyManagement 优先级更高 ——
+            如果 parent 还停在 3.2.5，最终解析结果是「Spring AI 1.1.8 + Boot 3.2.5」，
+            版本错配会在运行期炸（NoSuchMethodError / 自动配置失效），
+            而编译期往往能过，非常难排查。
+
+            3.2.5 → 3.5.15 的实际影响：
+              Spring Framework 6.1.6 → 6.2.x
+              Spring Security  6.2.4 → 6.5.x
+            两者在我们的用法范围内（SecurityFilterChain DSL、authorizeHttpRequests）
+            都是向后兼容的小版本升级。
+        -->
+        <version>3.5.15</version>
         <relativePath/> <!-- lookup parent from repository -->
     </parent>
-    <!--
-    Maven 仓库配置。
-    central 提供绝大多数依赖；spring-milestones 是给 Spring AI 里程碑版用的
-    （第 2 步引入 Spring AI 时才真正用到，现在先配好）。
--->
-    <repositories>
-        <repository>
-            <id>central</id>
-            <url>https://repo1.maven.org/maven2</url>
-            <snapshots><enabled>false</enabled></snapshots>
-        </repository>
-        <repository>
-            <id>spring-milestones</id>
-            <name>Spring Milestones</name>
-            <url>https://repo.spring.io/milestone</url>
-            <snapshots><enabled>false</enabled></snapshots>
-        </repository>
-    </repositories>
 
     <groupId>com.agentforge</groupId>
 
@@ -39,10 +37,60 @@
 
     <properties>
         <java.version>17</java.version>
-        <mybatis-plus.version>3.5.8</mybatis-plus.version>
+        <!--
+            MyBatis-Plus 版本说明：
+            3.5.8 是 2024-09 的版本，对应 Spring Boot 3.2 时代；
+            3.5.17（2026-07）基于 spring-boot-dependencies 3.5.9 构建，与 Boot 3.5.15 匹配。
+
+            ⚠️ 3.5.9 起有一个破坏性拆分：JSqlParser 相关功能（PaginationInnerInterceptor 等）
+            被拆到独立模块 mybatis-plus-jsqlparser，而且在 mybatis-plus 里是 optional（不传递）。
+            所以下面 dependencies 里必须显式引入，否则分页插件运行期抛 NoClassDefFoundError。
+        -->
+        <mybatis-plus.version>3.5.17</mybatis-plus.version>
         <jjwt.version>0.12.5</jjwt.version>
-        <springdoc.version>2.5.0</springdoc.version>
+        <!-- springdoc 2.9.x 系列基于 Spring Boot 3.5.x 构建（其 parent 是 3.5.16） -->
+        <springdoc.version>2.9.1</springdoc.version>
+        <!--
+            Spring AI 版本。
+            1.1.8 是当前 1.1.x 稳定线（2026-06），要求 Spring Boot 3.5.15。
+            注意：2.x 系列要求 Spring Boot 4.x，本项目用不了。
+        -->
+        <spring-ai.version>1.1.8</spring-ai.version>
     </properties>
+
+    <!--
+        Maven 仓库配置。
+        Spring AI 1.1.8 已经 GA，所有依赖都在 Maven Central，
+        所以不需要 spring-milestones 仓库（那是里程碑版才用的）。
+    -->
+    <repositories>
+        <repository>
+            <id>central</id>
+            <url>https://repo1.maven.org/maven2</url>
+            <snapshots><enabled>false</enabled></snapshots>
+        </repository>
+    </repositories>
+
+    <!--
+        Spring AI BOM —— 统一管理所有 spring-ai-* 依赖的版本。
+
+        作用：声明 BOM 之后，引入 spring-ai-xxx 的 starter 时【不需要写 version】，
+        版本统一由 ${spring-ai.version} 决定，避免各子包版本不一致。
+
+        ⚠️ 注意 BOM 只管 Spring AI 自己的包，管不了 Spring Boot 的版本 ——
+        Boot 版本是由上面的 parent 决定的，两者必须匹配（见 parent 处注释）。
+    -->
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.springframework.ai</groupId>
+                <artifactId>spring-ai-bom</artifactId>
+                <version>${spring-ai.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <dependencies>
         <!-- ==================== Web ==================== -->
@@ -83,6 +131,7 @@
             <artifactId>lombok</artifactId>
             <optional>true</optional>
         </dependency>
+
         <!-- ==================== 数据持久化 ==================== -->
         <!--
             ⚠️ 必须是 mybatis-plus-spring-boot3-starter
@@ -91,6 +140,21 @@
         <dependency>
             <groupId>com.baomidou</groupId>
             <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
+            <version>${mybatis-plus.version}</version>
+        </dependency>
+        <!--
+            ⚠️ 分页插件的必需依赖（MyBatis-Plus 3.5.9 起拆分出来）。
+
+            MyBatisPlusConfig 里用了 PaginationInnerInterceptor，它背后依赖 JSqlParser
+            解析 SQL 才能改写成 LIMIT 语句。而从 3.5.9 开始：
+              - JSqlParser 相关代码被移到 mybatis-plus-jsqlparser 模块
+              - mybatis-plus 主包对它是 <optional>true</optional>（不传递）
+            所以不显式引入的话，应用能正常启动，但一旦调用分页查询就抛
+            NoClassDefFoundError: net/sf/jsqlparser/... —— 属于"启动没问题、用时才炸"的隐蔽故障。
+        -->
+        <dependency>
+            <groupId>com.baomidou</groupId>
+            <artifactId>mybatis-plus-jsqlparser</artifactId>
             <version>${mybatis-plus.version}</version>
         </dependency>
 
@@ -127,6 +191,23 @@
             <version>${springdoc.version}</version>
         </dependency>
 
+        <!-- ==================== Spring AI（大模型接入） ==================== -->
+        <!--
+            DeepSeek 官方 starter。
+            ⚠️ 不写 version —— 由上面的 spring-ai-bom 统一管理。
+
+            为什么用官方 deepseek starter 而不是 openai starter 改 base-url：
+              DeepSeek 的 API 虽然兼容 OpenAI 协议，但官方 starter 封装了
+              正确的默认 base-url、模型名和参数约束，配置项也更直观
+              （spring.ai.deepseek.api-key / chat.options.model）。
+
+            它会自动配置出 ChatClient.Builder，我们在 config/ 里基于它构建 ChatClient Bean。
+        -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-model-deepseek</artifactId>
+        </dependency>
+
         <!-- ==================== 测试 ==================== -->
         <!-- ⚠️ Boot 3 里测试只有这两个，没有 -webmvc-test / -data-redis-test 那些 -->
         <dependency>
@@ -155,10 +236,7 @@
                         <artifactId>lombok</artifactId></path>   ← 没有 version
                     </annotationProcessorPaths>
                 那段只在 Spring Boot 4.x 下能工作（Boot 4 的 parent 对 lombok 做了版本管理）。
-                换成 Boot 3.2.5 后会直接编译失败：
-                    Resolution of annotationProcessorPath dependencies failed:
-                    version can neither be null, empty nor blank
-                Boot 3.x 的 maven-compiler-plugin 3.11.0 默认会扫描 classpath 上的注解处理器，
+                Boot 3.x 的 maven-compiler-plugin 默认会扫描 classpath 上的注解处理器，
                 项目里已经有 lombok 依赖，所以不需要显式声明。
             -->
         </plugins>

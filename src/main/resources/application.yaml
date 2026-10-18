@@ -45,6 +45,33 @@ spring:
       port: ${REDIS_PORT:6379}
       timeout: 3s
 
+  # ---------------- Spring AI：DeepSeek 大模型 ----------------
+  #
+  # 这些属性由 spring-ai-starter-model-deepseek 的自动配置读取，
+  # 最终创建出 DeepSeekChatModel / ChatClient.Builder 两个 Bean。
+  #
+  # ⚠️ api-key 故意不给默认值，理由和 DB_PASSWORD 一致：
+  #    给了默认值等于把密钥明文留在仓库里；不给默认值则未配置时启动直接报
+  #    Could not resolve placeholder 'DEEPSEEK_API_KEY'，
+  #    让配置问题在第一秒暴露，而不是等到第一次调用模型时才失败。
+  #
+  # ⚠️ 如果 .env 里没有 DEEPSEEK_API_KEY，启动会失败在：
+  #    DeepSeekChatAutoConfiguration → "DeepSeek API key must be set"
+  #    这是预期行为（fail fast），不是 bug。
+  ai:
+    deepseek:
+      api-key: ${DEEPSEEK_API_KEY}
+      # DeepSeek 官方端点。starter 内置默认值就是这个，写出来是为了让运维一眼可见。
+      base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
+      chat:
+        options:
+          # deepseek-chat：通用对话模型（支持 function calling / tool calling）
+          # deepseek-reasoner：推理模型（R1），不支持 function calling
+          # ⚠️ 第 3 步要做工具编排，必须用 deepseek-chat
+          model: ${DEEPSEEK_MODEL:deepseek-chat}
+          # 温度：0 最确定，2 最随机。工具调用场景建议 0.2~0.7，避免模型乱选工具。
+          temperature: ${DEEPSEEK_TEMPERATURE:0.7}
+
 # ---------------- MyBatis-Plus ----------------
 mybatis-plus:
   configuration:
