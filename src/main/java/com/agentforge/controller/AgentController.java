@@ -5,26 +5,44 @@ import com.agentforge.common.Result;
 import com.agentforge.dto.ChatReply;
 import com.agentforge.dto.ChatRequest;
 import com.agentforge.security.LoginUser;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.memory.ChatMemory;
+import org.springframework.ai.chat.metadata.Usage;
+import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.http.MediaType;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.util.StringUtils;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+import reactor.core.Disposable;
+import reactor.core.publisher.Flux;
 
+import java.io.IOException;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Agent 对话接口（带多轮记忆）。
+ * Agent 对话接口。
  * <p>
- * ⚠️ 这个接口不在白名单里，必须携带有效 token —— 它同时验证了认证链路与 AI 链路。
+ * 三个端点：
+ * <ul>
+ *   <li>{@code POST /agent/chat} —— 同步，等模型生成完整回答后一次性返回</li>
+ *   <li>{@code POST /agent/chat/stream} —— SSE 流式，逐字推送</li>
+ *   <li>{@code DELETE /agent/conversation/{id}} —— 清空某个会话的记忆</li>
+ * </ul>
+ * <p>
+ * ⚠️ 三个端点都不在白名单里，必须携带有效 token。
  */
 @Slf4j
 @Tag(name = "Agent", description = "AI 智能体对话")
@@ -33,38 +51,44 @@ import java.util.UUID;
 public class AgentController {
 
     /**
-     * 会话 id 的用户前缀分隔符。
+     * SSE 连接超时时间。
      * <p>
-     * 会话 id 的格式是 {@code u{userId}:{uuid}}，例如 {@code u1:3f2a9c1e-...}。
-     * 用前缀把会话绑定到用户，是为了防止下面这个越权：
+     * ⚠️ 为什么不用 0（永不超时）：
+     * {@code new SseEmitter(0L)} 表示永不超时。如果客户端异常断开
+     * （断网、直接关页面）且服务端没能及时感知，这个连接会一直挂在容器里，
+     * 占用一个请求线程和一个 HTTP 连接，长期运行会累积成资源泄漏。
      * <p>
-     * 如果不校验前缀，用户 A 只要猜到用户 B 的 conversationId，
-     * 就能带着它发消息，从而【读到 B 的全部对话历史】——
-     * 因为 ChatMemory 是按 conversationId 存取消息的，不认人。
+     * 2 分钟足够覆盖一次完整的长回答生成，又不至于让死连接无限存活。
      */
+    private static final long STREAM_TIMEOUT_MS = 120_000L;
+
+    /** SSE 事件名：会话元信息（第一个事件，内容是 conversationId 原文） */
+    private static final String EVENT_META = "meta";
+
+    /** SSE 事件名：回答的文本分片（内容是 JSON 字符串） */
+    private static final String EVENT_MESSAGE = "message";
+
     private static final String USER_PREFIX_SEPARATOR = ":";
 
     private final ChatClient chatClient;
+    private final ChatMemory chatMemory;
+    private final ObjectMapper objectMapper;
 
-    public AgentController(ChatClient chatClient) {
+    public AgentController(ChatClient chatClient, ChatMemory chatMemory, ObjectMapper objectMapper) {
         this.chatClient = chatClient;
+        this.chatMemory = chatMemory;
+        this.objectMapper = objectMapper;
     }
 
+    // ==================== 同步对话 ====================
+
     /**
-     * 单轮 / 多轮对话。
-     * <p>
-     * 第一次调用不传 conversationId，服务端生成一个并通过响应返回；
-     * 前端保存后，后续调用都带上它，模型就能看到之前的上下文。
-     *
-     * @param request 用户消息 + 可选的会话 id
-     * @return 会话 id + 模型的回答
+     * 同步对话（带多轮记忆）。
      */
-    @Operation(summary = "对话（带记忆）", description = "需要带 Authorization: Bearer <token>")
+    @Operation(summary = "对话（带记忆，同步）", description = "需要带 Authorization: Bearer <token>")
     @PostMapping("/chat")
     public Result<ChatReply> chat(@Valid @RequestBody ChatRequest request) {
-        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
-        LoginUser loginUser = (LoginUser) authentication.getPrincipal();
-
+        LoginUser loginUser = currentUser();
         String conversationId = resolveConversationId(loginUser, request.getConversationId());
 
         long startNanos = System.nanoTime();
@@ -72,19 +96,21 @@ public class AgentController {
                 loginUser.getUserId(), conversationId, request.getMessage().length());
 
         try {
-            // ⚠️ advisors(...) 里的 ChatMemory.CONVERSATION_ID 是必填参数。
-            //    不传的话 MessageChatMemoryAdvisor 会抛 IllegalArgumentException。
-            //    传了之后，advisor 会自动读历史、拼 messages、写回新消息。
-            String answer = chatClient.prompt()
+            // ⚠️ 用 chatResponse() 而不是 content()：
+            //    content() 只取文本，把响应里的 Usage（token 用量）丢掉了。
+            //    拿不到用量就无法回答"这次对话花了多少钱""哪个用户消耗最多"。
+            ChatResponse response = chatClient.prompt()
                     .user(request.getMessage())
                     .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
                     .call()
-                    .content();
+                    .chatResponse();
+
+            String answer = extractText(response);
 
             long costMs = (System.nanoTime() - startNanos) / 1_000_000;
-            log.info("AI 对话完成：userId={}, conversationId={}, 耗时={}ms, 回答长度={}",
+            log.info("AI 对话完成：userId={}, conversationId={}, 耗时={}ms, 回答长度={}, token用量={}",
                     loginUser.getUserId(), conversationId, costMs,
-                    answer == null ? 0 : answer.length());
+                    answer == null ? 0 : answer.length(), formatUsage(response));
 
             return Result.success(new ChatReply(conversationId, answer));
 
@@ -98,8 +124,204 @@ public class AgentController {
         }
     }
 
+    // ==================== 流式对话 ====================
+
     /**
-     * 决定本次对话使用哪个会话 id。
+     * 流式对话（SSE），逐字推送。
+     * <p>
+     * 事件格式：
+     * <pre>
+     * event:meta
+     * data:u1:3f2a9c1e5b7d4a8f9c0e1d2b3a4f5e6d      ← 前端保存这个 conversationId
+     *
+     * event:message
+     * data:"你"                                       ← 注意是 JSON 字符串（带引号）
+     *
+     * event:message
+     * data:"好"
+     * </pre>
+     * <p>
+     * ⚠️ 为什么每个分片要 JSON 序列化（带引号和转义）而不是直接发原文：
+     * <p>
+     * SSE 的帧格式是「一行一个 data: 字段」。如果分片里含有换行符
+     * （模型输出 markdown 时极常见，比如列表和代码块），
+     * 直接发会让一个 data 字段被拆成多行，前端收到的事件结构就乱了。
+     * <p>
+     * JSON 序列化后，换行会变成字面的 \n 两个字符，不产生真正的换行，
+     * SSE 帧结构始终安全。前端解析时 JSON.parse(e.data) 即可拿回原文。
+     */
+    @Operation(summary = "对话（带记忆，SSE 流式）", description = "需要带 Authorization: Bearer <token>")
+    @PostMapping(value = "/chat/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter chatStream(@Valid @RequestBody ChatRequest request) {
+        LoginUser loginUser = currentUser();
+        String conversationId = resolveConversationId(loginUser, request.getConversationId());
+
+        SseEmitter emitter = new SseEmitter(STREAM_TIMEOUT_MS);
+
+        // 保存上游 Flux 的订阅句柄，用于在客户端断开时主动取消订阅。
+        // ⚠️ 用 AtomicReference 是因为这些回调可能在赋值之前就被触发。
+        AtomicReference<Disposable> upstream = new AtomicReference<>();
+
+        // ⚠️ 这三个回调是"客户端断开/超时/出错时停止继续调模型"的唯一手段。
+        //    不注册的话：客户端关掉页面后，服务端仍会继续从 DeepSeek 拉数据，
+        //    每次 send 都写进一个已经死掉的连接 —— 白烧 token（真金白银）。
+        emitter.onCompletion(() -> disposeQuietly(upstream, conversationId, "正常完成"));
+        emitter.onTimeout(() -> {
+            disposeQuietly(upstream, conversationId, "超时");
+            emitter.complete();
+        });
+        emitter.onError(t -> disposeQuietly(upstream, conversationId, "出错: " + t.getMessage()));
+
+        // 先把 conversationId 发给前端，前端才能用它延续会话
+        try {
+            emitter.send(SseEmitter.event().name(EVENT_META).data(conversationId));
+        } catch (IOException e) {
+            log.warn("SSE 无法发送元信息，客户端可能已断开：conversationId={}", conversationId);
+            emitter.completeWithError(e);
+            return emitter;
+        }
+
+        long startNanos = System.nanoTime();
+        long[] firstChunkNanos = {0L};
+
+        log.info("AI 流式对话开始：userId={}, conversationId={}, 消息长度={}",
+                loginUser.getUserId(), conversationId, request.getMessage().length());
+
+        Flux<String> contentFlux = chatClient.prompt()
+                .user(request.getMessage())
+                .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
+                .stream()
+                .content();
+
+        Disposable subscription = contentFlux.subscribe(
+                // 每个分片到达
+                chunk -> {
+                    if (firstChunkNanos[0] == 0L) {
+                        firstChunkNanos[0] = System.nanoTime();
+                        log.info("AI 流式首字节到达：conversationId={}, 首字耗时={}ms",
+                                conversationId,
+                                (firstChunkNanos[0] - startNanos) / 1_000_000);
+                    }
+                    try {
+                        // 见方法注释：JSON 序列化保证分片里即使有换行也不会破坏 SSE 帧
+                        String json = objectMapper.writeValueAsString(chunk);
+                        emitter.send(SseEmitter.event().name(EVENT_MESSAGE).data(json));
+                    } catch (IOException sendError) {
+                        // 客户端断开：抛出去让 Reactor 取消上游订阅，停止继续消耗模型
+                        throw new IllegalStateException("SSE 推送失败，客户端可能已断开", sendError);
+                    }
+                },
+                // 出错
+                error -> {
+                    log.error("AI 流式对话失败：conversationId={}, 耗时={}ms",
+                            conversationId,
+                            (System.nanoTime() - startNanos) / 1_000_000, error);
+                    emitter.completeWithError(error);
+                },
+                // 全部完成
+                () -> {
+                    long costMs = (System.nanoTime() - startNanos) / 1_000_000;
+                    long firstMs = firstChunkNanos[0] == 0L
+                            ? -1L
+                            : (firstChunkNanos[0] - startNanos) / 1_000_000;
+                    log.info("AI 流式对话完成：conversationId={}, 总耗时={}ms, 首字耗时={}ms",
+                            conversationId, costMs, firstMs);
+                    emitter.complete();
+                }
+        );
+
+        upstream.set(subscription);
+        return emitter;
+    }
+
+    // ==================== 会话清理 ====================
+
+    /**
+     * 清空指定会话的记忆。
+     * <p>
+     * ⚠️ 为什么需要这个接口：
+     * 记忆表 SPRING_AI_CHAT_MEMORY 只增不减。没有删除能力的话，
+     * 长期运行会无限膨胀；用户也没有"重新开始一段对话"的入口
+     * （虽然不传 conversationId 就能开新会话，但旧会话的数据仍然留在库里）。
+     * <p>
+     * ⚠️ 同样要校验归属：否则用户 A 可以删掉用户 B 的会话。
+     */
+    @Operation(summary = "清空会话记忆", description = "需要带 Authorization: Bearer <token>")
+    @DeleteMapping("/conversation/{conversationId}")
+    public Result<Void> clearConversation(@PathVariable String conversationId) {
+        LoginUser loginUser = currentUser();
+        // 复用同一套归属校验：前缀不是自己的直接 403
+        String resolved = resolveConversationId(loginUser, conversationId);
+
+        chatMemory.clear(resolved);
+        log.info("已清空会话记忆：userId={}, conversationId={}", loginUser.getUserId(), resolved);
+
+        return Result.<Void>success(null);
+    }
+
+    // ==================== 私有方法 ====================
+
+    /**
+     * 取当前登录用户。
+     */
+    private LoginUser currentUser() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        return (LoginUser) authentication.getPrincipal();
+    }
+
+    /**
+     * 从响应里取纯文本回答。
+     */
+    private String extractText(ChatResponse response) {
+        if (response == null || response.getResult() == null) {
+            return null;
+        }
+        return response.getResult().getOutput().getText();
+    }
+
+    /**
+     * 把 token 用量格式化成可读字符串，用于日志。
+     * <p>
+     * ⚠️ 全程做空值防御：不同模型/供应商返回的 Usage 字段完整性不一样，
+     * 有的只有 prompt/completion，有的连 usage 整个都没有。
+     * 日志格式化绝不该因为统计字段缺失而抛异常。
+     */
+    private String formatUsage(ChatResponse response) {
+        if (response == null || response.getMetadata() == null) {
+            return "unknown";
+        }
+        Usage usage = response.getMetadata().getUsage();
+        if (usage == null) {
+            return "unknown";
+        }
+        try {
+            Integer prompt = usage.getPromptTokens();
+            Integer completion = usage.getCompletionTokens();
+            Integer total = usage.getTotalTokens();
+            return String.format("prompt=%s, completion=%s, total=%s", prompt, completion, total);
+        } catch (Exception e) {
+            // 统计字段缺失不该影响主流程
+            return "unavailable(" + e.getClass().getSimpleName() + ")";
+        }
+    }
+
+    /**
+     * 停止上游订阅。
+     * <p>
+     * dispose() 是幂等的，重复调用安全。这里包一层只为了统一打日志。
+     */
+    private void disposeQuietly(AtomicReference<Disposable> upstream,
+                                String conversationId,
+                                String reason) {
+        Disposable d = upstream.get();
+        if (d != null && !d.isDisposed()) {
+            d.dispose();
+            log.info("已停止上游模型订阅：conversationId={}, 原因={}", conversationId, reason);
+        }
+    }
+
+    /**
+     * 决定本次对话使用哪个会话 id，并校验归属。
      * <p>
      * 三种情况：
      * <ol>
@@ -111,9 +333,6 @@ public class AgentController {
      * ⚠️ 为什么由服务端生成而不是让客户端随便传：
      * 会话 id 是 ChatMemory 的唯一定位键，谁拿到它谁就能读到那批消息。
      * 由服务端生成并强制带上用户前缀，才能保证"一个用户的会话只属于他自己"。
-     *
-     * @param loginUser 当前登录用户
-     * @param requested 客户端传来的会话 id（可为空）
      */
     private String resolveConversationId(LoginUser loginUser, String requested) {
         String prefix = "u" + loginUser.getUserId() + USER_PREFIX_SEPARATOR;
@@ -130,7 +349,6 @@ public class AgentController {
         }
 
         if (!requested.startsWith(prefix)) {
-            // 越权访问别人的会话
             log.warn("拒绝跨用户访问会话：userId={}, 请求的 conversationId={}",
                     loginUser.getUserId(), requested);
             throw new BusinessException(403, "无权访问该会话");

@@ -32,7 +32,13 @@ public class ChatRequest {
      * 服务端会校验它的前缀必须是 "u{当前用户id}:"，
      * 否则用户可以伪造别人的会话 id，读到别人的对话内容（越权）。
      * 校验逻辑见 AgentController#resolveConversationId。
+     * <p>
+     * ⚠️ 长度上限是 64 而不是随手写个 100 —— 校验规则必须和存储容量对齐：
+     * 数据库列 SPRING_AI_CHAT_MEMORY.conversation_id 是 VARCHAR(64)。
+     * 如果这里放宽到 100，客户端传 80 字符的 id 能通过参数校验，
+     * 但写库时会报 Data too long for column，最终变成一个 500 错误
+     * （用户看到"系统繁忙"，实际是入参没约束住）。
      */
-    @Size(max = 100, message = "会话 id 长度不能超过 100 个字符")
+    @Size(max = 64, message = "会话 id 长度不能超过 64 个字符")
     private String conversationId;
 }

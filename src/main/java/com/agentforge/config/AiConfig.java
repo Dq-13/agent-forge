@@ -3,6 +3,8 @@ package com.agentforge.config;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
 import org.springframework.ai.chat.memory.ChatMemory;
+import org.springframework.ai.chat.memory.ChatMemoryRepository;
+import org.springframework.ai.chat.memory.MessageWindowChatMemory;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -52,6 +54,50 @@ public class AiConfig {
             """;
 
     /**
+     * 对话记忆保留的消息条数上限。
+     * <p>
+     * ⚠️ 20 条 ≈ 10 轮问答（一问一答算 2 条），更早的消息会被静默丢弃。
+     * <p>
+     * 为什么不做成更大：
+     * 每次请求都会把窗口内的历史全量发给模型，条数越多 →
+     * 输入 token 越多 → 越贵、越慢，而且 deepseek-chat 的上下文窗口有硬上限。
+     * <p>
+     * 为什么不做成更小：
+     * 太小会导致"刚说过的话就忘了"，多轮体验断崖式下降。
+     * <p>
+     * ⚠️ 真实产品应该按【token 数】而不是【消息条数】来控制窗口，
+     * 因为一条长消息可能相当于几十条短消息。这里用条数是简化处理。
+     */
+    private static final int MEMORY_MAX_MESSAGES = 20;
+
+    /**
+     * 显式声明对话记忆，而不是依赖自动配置的默认值。
+     * <p>
+     * ⚠️ 为什么要自己声明：
+     * Spring AI 的自动配置确实会给一个默认的 MessageWindowChatMemory，
+     * 但"保留多少条"是【业务决策】，不该藏在框架的默认值里 ——
+     * 框架哪天调整默认值，你的行为和成本模型就跟着变了，而且代码里看不出来。
+     * 显式声明后，这个数字是代码的一部分，改它需要经过 review。
+     * <p>
+     * ⚠️ 如果启动时报 "找到多个 ChatMemory Bean"：
+     * 说明自动配置没有退让。给 AutoConfiguration 加
+     * {@code @ConditionalOnMissingBean(ChatMemory.class)} 是 Spring Boot 的惯例，
+     * 正常不会冲突；万一冲突，可在 application.yaml 里设
+     * {@code spring.main.allow-bean-definition-overriding: true}，
+     * 但优先查清是谁在重复注册。
+     *
+     * @param repository 由 spring-ai-starter-model-chat-memory-repository-jdbc
+     *                   自动配置提供，底层是 MySQL 的 JdbcChatMemoryRepository
+     */
+    @Bean
+    public ChatMemory chatMemory(ChatMemoryRepository repository) {
+        return MessageWindowChatMemory.builder()
+                .chatMemoryRepository(repository)
+                .maxMessages(MEMORY_MAX_MESSAGES)
+                .build();
+    }
+
+    /**
      * 构建整个应用共用的 ChatClient。
      * <p>
      * ⚠️ 加了 {@link MessageChatMemoryAdvisor} 之后，每次调用会自动做三件事：
@@ -63,7 +109,7 @@ public class AiConfig {
      * 否则 advisor 会抛 IllegalArgumentException —— 它没有默认会话 id。
      *
      * @param builder    由 Spring AI 自动配置提供，已绑定 DeepSeek 模型
-     * @param chatMemory 由 Spring AI 自动配置提供，底层是 MySQL（JDBC）
+     * @param chatMemory 本类上面声明的 Bean，底层存储是 MySQL（JDBC）
      */
     @Bean
     public ChatClient chatClient(ChatClient.Builder builder, ChatMemory chatMemory) {

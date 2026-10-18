@@ -7,10 +7,9 @@ AI 智能体平台（开发中）
 
 > 当前进度：
 > - ✅ **第 1 步（用户体系 + 认证）已完成**
-> - ✅ **第 2 步（接入大模型，单轮对话）已完成**
-> - 🚧 **第 4 步（多轮对话记忆）部分完成**（持久化与多轮上下文已通，上下文裁剪待做）
-> - ⬜ 第 3 步（工具注册与编排）未开始
-> - ⬜ 流式输出未实现
+> - ✅ **第 2 步（接入大模型 + 单轮/流式对话）已完成**
+> - 🚧 **第 4 步（多轮对话记忆）基本完成**（MySQL 持久化 + 会话隔离 + 流式 + 会话清理；上下文按 token 裁剪待做）
+> - ⬜ 第 3 步（工具注册与编排）未开始 —— 这是本项目与"套壳聊天"的核心差异
 
 ## 技术栈
 
@@ -110,9 +109,11 @@ spring:
 
 | 方法 | 路径 | 说明 | 需要登录 |
 |---|---|---|---|
-| POST | `/agent/chat` | 对话（带多轮记忆） | **是** |
+| POST | `/agent/chat` | 对话（带多轮记忆，同步返回） | **是** |
+| POST | `/agent/chat/stream` | 对话（SSE 流式，逐字推送） | **是** |
+| DELETE | `/agent/conversation/{conversationId}` | 清空某个会话的记忆 | **是** |
 
-**请求示例**（第一轮，不传 `conversationId`）：
+#### 同步对话
 
 ```json
 { "message": "我叫王小明，请记住这个名字" }
@@ -139,6 +140,52 @@ spring:
 
 ```json
 { "code": 200, "data": { "conversationId": "u1:196705627f634d70951acbd7aa67a0f0", "answer": "你叫王小明。" } }
+```
+
+#### 流式对话（SSE）
+
+```
+POST /agent/chat/stream
+Accept: text/event-stream
+Body: { "message": "用三句话介绍你自己", "conversationId": "u1:..." }   // conversationId 可省略
+```
+
+响应是一串 SSE 事件，**逐字推送**：
+
+```
+event:meta
+data:u1:3f2a9c1e5b7d4a8f9c0e1d2b3a4f5e6d       ← 第一个事件：会话 id
+
+event:message
+data:"你好"
+
+event:message
+data:"！"
+
+event:message
+data:"我是"                                    ← 持续到达，前端追加渲染
+```
+
+> ⚠️ **`data` 是 JSON 字符串（带引号）**，不是纯文本。
+> 因为 SSE 的帧格式是一行一个 `data:` 字段，而模型输出里常有换行（markdown 列表、代码块），
+> 直接发原文会把一个事件拆成多行、破坏帧结构。JSON 序列化后换行变成字面的 `\n`，始终安全。
+> 前端用 `JSON.parse(event.data)` 取回原文。
+
+用 curl 测试时必须加 `-N`（禁用缓冲），否则看不到逐字效果：
+
+```bash
+curl -N -X POST http://localhost:8081/agent/chat/stream \
+  -H "Content-Type: application/json" \
+  -H "Accept: text/event-stream" \
+  -H "Authorization: Bearer <token>" \
+  -d '{"message":"用三句话介绍你自己"}'
+```
+
+**清理会话**：
+
+```bash
+curl -X DELETE http://localhost:8081/agent/conversation/u1:3f2a... \
+  -H "Authorization: Bearer <token>"
 ```
 
 ## 架构说明
@@ -237,13 +284,17 @@ POST /agent/chat  { message, conversationId? }
 
 ### 对话相关
 
-- **上下文窗口是"最近 20 条消息"**（约 10 轮），更早的内容会被静默丢弃。
-  没有做摘要压缩或关键信息提取 —— 用户问"10 轮之前说过什么"时模型答不出来
-- **没有流式输出**，用户要等整段回答生成完（1~20 秒）才看到内容
-- **没有 token 用量统计**，无法知道每次对话花了多少钱
-- **没有会话列表接口**，前端无法展示"我的历史会话"
+- **上下文窗口是"最近 20 条消息"**（约 10 轮，见 `AiConfig.MEMORY_MAX_MESSAGES`），
+  更早的内容会被静默丢弃。没有做摘要压缩或关键信息提取 ——
+  用户问"10 轮之前说过什么"时模型答不出来
+- **窗口按消息条数而非 token 数计算**：一条长消息可能顶几十条短消息，
+  所以"20 条"对应的真实输入规模是不稳定的
+- **token 用量只打日志，没有落库**：可以看到单次消耗，但无法做按用户/按时段的成本统计
+- **没有会话列表接口**，前端无法展示"我的历史会话"（只有按 id 删除，没有查询）
 - **JDBC 记忆存储不保存工具调用消息** —— 第 3 步做工具编排时要处理这个限制
 - **单条消息长度上限 4000 字符**，按字符数而非 token 数计算（中文约 1~2 token/字）
+- **同一会话的并发请求没有串行化**：同一用户同时对同一个 conversationId 发两条消息，
+  两条都可能读到同一份历史，写入顺序也不确定
 
 ### 工程化相关
 
@@ -254,8 +305,9 @@ POST /agent/chat  { message, conversationId? }
 
 ## 后续计划
 
-- [ ] 第 2 步收尾：流式输出（SSE）
+- [x] 第 2 步：接入大模型 + 单轮对话 + **流式输出（SSE）**
+- [x] 第 4 步：对话记忆（MySQL 持久化 + 会话隔离 + 会话清理）
 - [ ] 第 3 步：工具注册与编排机制（本项目与普通"套壳聊天"的核心差异）
-- [ ] 第 4 步收尾：上下文窗口裁剪策略、会话列表接口、token 用量统计
+- [ ] 第 4 步收尾：上下文窗口按 token 裁剪、会话列表接口、用量落库
 - [ ] 登录限流（Redis 计数 + 失败锁定）
 - [ ] 工程化：Docker Compose、CI、集成测试
