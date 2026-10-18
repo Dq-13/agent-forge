@@ -22,4 +22,17 @@ public class ChatRequest {
     @NotBlank(message = "消息内容不能为空")
     @Size(max = 4000, message = "单条消息长度不能超过 4000 个字符")
     private String message;
+    /**
+     * 会话 id。
+     * <p>
+     * ⚠️ 可以为空 —— 为空表示"开启一个新会话"，服务端会生成一个并存到响应里返回。
+     * 前端拿到后，后续对话都带上它，模型就能看到之前的上下文。
+     * <p>
+     * ⚠️ 这个值虽然由客户端传来，但【不能直接信任】。
+     * 服务端会校验它的前缀必须是 "u{当前用户id}:"，
+     * 否则用户可以伪造别人的会话 id，读到别人的对话内容（越权）。
+     * 校验逻辑见 AgentController#resolveConversationId。
+     */
+    @Size(max = 100, message = "会话 id 长度不能超过 100 个字符")
+    private String conversationId;
 }

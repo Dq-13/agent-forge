@@ -72,6 +72,28 @@ spring:
           # 温度：0 最确定，2 最随机。工具调用场景建议 0.2~0.7，避免模型乱选工具。
           temperature: ${DEEPSEEK_TEMPERATURE:0.7}
 
+    # ---------------- Spring AI：对话记忆 ----------------
+    #
+    # 为什么用 JDBC 存储而不是默认的内存存储：
+    #   内存存储（InMemoryChatMemoryRepository）应用一重启会话历史就全丢。
+    #   存进 MySQL 后，历史跨重启、跨实例都能读到。
+    #
+    # ⚠️ 为什么 initialize-schema 显式设成 never：
+    #   本项目的应用账号 agentforge_app 只有 DML 权限、没有 DDL 权限（最小权限原则），
+    #   所以表由运维用 root 手动创建，应用只负责读写。
+    #
+    #   官方可选值：
+    #     embedded —— 默认值，只对内嵌库（H2/HSQL/Derby）生效，MySQL 不会触发
+    #     always   —— 总是自动建表（需要 DDL 权限，会让应用账号获得建表能力）
+    #     never    —— 从不自动建表
+    #
+    #   这里写 never 是"显式表达意图"，即使默认值 embedded 对 MySQL 本来也不生效。
+    chat:
+      memory:
+        repository:
+          jdbc:
+            initialize-schema: never
+
 # ---------------- MyBatis-Plus ----------------
 mybatis-plus:
   configuration:

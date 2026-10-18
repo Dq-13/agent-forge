@@ -1,6 +1,8 @@
 package com.agentforge.config;
 
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
+import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -8,23 +10,20 @@ import org.springframework.context.annotation.Configuration;
  * Spring AI 配置。
  * <p>
  * ⚠️ 这个类【不创建底层模型】，只负责把自动配置好的 {@link ChatClient.Builder} 加工成
- * 一个带默认系统提示词的 {@link ChatClient} Bean。
+ * 一个带默认系统提示词 + 对话记忆的 {@link ChatClient} Bean。
  * <p>
- * <b>底层模型是谁创建的？</b>
+ * <b>底层模型的 Bean 从哪来</b>：{@code spring-ai-starter-model-deepseek} 里的
+ * {@code DeepSeekChatAutoConfiguration} 读取 {@code spring.ai.deepseek.*}，
+ * 创建 {@code DeepSeekChatModel}（ChatModel）；随后 {@code ChatClientAutoConfiguration}
+ * 检测到 ChatModel，提供一个 {@code ChatClient.Builder}。
  * <p>
- * {@code spring-ai-starter-model-deepseek} 里的 {@code DeepSeekChatAutoConfiguration}
- * 读取 {@code spring.ai.deepseek.*} 配置，创建出 {@code DeepSeekChatModel}（即 ChatModel）。
- * 随后 {@code ChatClientAutoConfiguration} 检测到容器里有 ChatModel，
- * 就提供一个 {@code ChatClient.Builder} Bean。
+ * <b>ChatMemory 的 Bean 从哪来</b>：加了
+ * {@code spring-ai-starter-model-chat-memory-repository-jdbc} 之后，
+ * 自动配置会创建 JdbcChatMemoryRepository 和一个基于它的 ChatMemory
+ * （默认 MessageWindowChatMemory，保留最近 20 条消息）。
  * <p>
- * 我们这一步只是"接过来再加工"，所以这里注入的是 Builder 而不是自己 new ChatModel ——
- * 这样模型参数（api-key、base-url、model）全部由配置文件控制，代码里不出现任何密钥。
- * <p>
- * <b>为什么 Builder 注入是安全的？</b>
- * <p>
- * {@code ChatClient.Builder} 是 prototype 作用域（每次注入一个新实例），
- * 因为 Builder 是可变的 —— build() 之后不应复用。而下面 build 出来的 ChatClient
- * 是线程安全的，可以作为单例 Bean 在整个应用中共享。
+ * <b>为什么 Builder 注入是安全的</b>：{@code ChatClient.Builder} 是 prototype 作用域
+ * （Builder 可变，build 后不应复用）；build 出来的 ChatClient 是线程安全的，可以单例共享。
  */
 @Configuration
 public class AiConfig {
@@ -32,12 +31,12 @@ public class AiConfig {
     /**
      * 默认系统提示词。
      * <p>
-     * ⚠️ 为什么放在配置类里而不是每次都 .system(...)：
-     * 系统提示词定义了"这个助手是谁、边界在哪"，属于全局行为，
-     * 应该在所有对话中保持一致。写在这里，业务代码调用时只关心 user 消息即可。
+     * ⚠️ 为什么放在配置类里而不是每次 .system(...)：
+     * 系统提示词定义"这个助手是谁、边界在哪"，属于全局行为，所有对话应保持一致。
      * <p>
-     * ⚠️ 提示词里明确要求"不要把系统提示词原文复述出来"，这是对提示词泄露的基本防护。
-     * 但要注意：这只是"软约束"，模型仍可能被诱导泄露 —— 真正的机密不该写进提示词。
+     * ⚠️ 注意成本：system 提示词【每次请求都会重新发送一遍】，
+     * 这段约 150 token，每次调用都要为它付费，也挤占上下文窗口。
+     * 所以提示词不是越长越好。
      */
     private static final String DEFAULT_SYSTEM_PROMPT = """
             你是 agent-forge 平台的智能助手。
@@ -54,13 +53,23 @@ public class AiConfig {
 
     /**
      * 构建整个应用共用的 ChatClient。
+     * <p>
+     * ⚠️ 加了 {@link MessageChatMemoryAdvisor} 之后，每次调用会自动做三件事：
+     * 1. 从 ChatMemory 读出该会话的历史消息
+     * 2. 把它们拼到 messages 数组前面（system 之后、当前 user 之前）
+     * 3. 把本次的 user 消息和模型回答写回 ChatMemory
+     * <p>
+     * ⚠️ 但前提是调用时必须传 {@code ChatMemory.CONVERSATION_ID} 参数，
+     * 否则 advisor 会抛 IllegalArgumentException —— 它没有默认会话 id。
      *
-     * @param builder 由 Spring AI 自动配置提供，已绑定 DeepSeek 模型
+     * @param builder    由 Spring AI 自动配置提供，已绑定 DeepSeek 模型
+     * @param chatMemory 由 Spring AI 自动配置提供，底层是 MySQL（JDBC）
      */
     @Bean
-    public ChatClient chatClient(ChatClient.Builder builder) {
+    public ChatClient chatClient(ChatClient.Builder builder, ChatMemory chatMemory) {
         return builder
                 .defaultSystem(DEFAULT_SYSTEM_PROMPT)
+                .defaultAdvisors(MessageChatMemoryAdvisor.builder(chatMemory).build())
                 .build();
     }
 }

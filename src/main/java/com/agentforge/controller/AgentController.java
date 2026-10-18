@@ -2,6 +2,7 @@ package com.agentforge.controller;
 
 import com.agentforge.common.BusinessException;
 import com.agentforge.common.Result;
+import com.agentforge.dto.ChatReply;
 import com.agentforge.dto.ChatRequest;
 import com.agentforge.security.LoginUser;
 import io.swagger.v3.oas.annotations.Operation;
@@ -9,28 +10,39 @@ import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.UUID;
+
 /**
- * Agent 对话接口。
+ * Agent 对话接口（带多轮记忆）。
  * <p>
- * 这是第 2 步的第一个接口，用来验证 Spring AI 到 DeepSeek 的整条链路是通的。
- * 目前只有单轮问答 —— 不带历史、不带工具。后续会逐步加上：
- * 第 3 步：工具注册与编排；第 4 步：多轮记忆与上下文裁剪。
- * <p>
- * ⚠️ <b>这个接口不在白名单里</b>，所以必须携带有效 token 才能访问。
- * 也就是说它同时验证了两件事：认证链路 + AI 链路。
+ * ⚠️ 这个接口不在白名单里，必须携带有效 token —— 它同时验证了认证链路与 AI 链路。
  */
 @Slf4j
 @Tag(name = "Agent", description = "AI 智能体对话")
 @RestController
 @RequestMapping("/agent")
 public class AgentController {
+
+    /**
+     * 会话 id 的用户前缀分隔符。
+     * <p>
+     * 会话 id 的格式是 {@code u{userId}:{uuid}}，例如 {@code u1:3f2a9c1e-...}。
+     * 用前缀把会话绑定到用户，是为了防止下面这个越权：
+     * <p>
+     * 如果不校验前缀，用户 A 只要猜到用户 B 的 conversationId，
+     * 就能带着它发消息，从而【读到 B 的全部对话历史】——
+     * 因为 ChatMemory 是按 conversationId 存取消息的，不认人。
+     */
+    private static final String USER_PREFIX_SEPARATOR = ":";
 
     private final ChatClient chatClient;
 
@@ -39,55 +51,91 @@ public class AgentController {
     }
 
     /**
-     * 单轮对话。
+     * 单轮 / 多轮对话。
      * <p>
-     * 每次请求都是独立的（无历史上下文），等价于"向模型提一个问，拿一个答"。
+     * 第一次调用不传 conversationId，服务端生成一个并通过响应返回；
+     * 前端保存后，后续调用都带上它，模型就能看到之前的上下文。
      *
-     * @param request 用户消息
-     * @return 模型的回答文本
+     * @param request 用户消息 + 可选的会话 id
+     * @return 会话 id + 模型的回答
      */
-    @Operation(summary = "单轮对话", description = "需要带 Authorization: Bearer <token>")
+    @Operation(summary = "对话（带记忆）", description = "需要带 Authorization: Bearer <token>")
     @PostMapping("/chat")
-    public Result<String> chat(@Valid @RequestBody ChatRequest request) {
-        // 当前登录用户 —— 目前只用于日志，第 4 步做会话归属时会真正用到。
+    public Result<ChatReply> chat(@Valid @RequestBody ChatRequest request) {
         Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
         LoginUser loginUser = (LoginUser) authentication.getPrincipal();
 
+        String conversationId = resolveConversationId(loginUser, request.getConversationId());
+
         long startNanos = System.nanoTime();
-        log.info("AI 对话请求：userId={}, 消息长度={}", loginUser.getUserId(), request.getMessage().length());
+        log.info("AI 对话请求：userId={}, conversationId={}, 消息长度={}",
+                loginUser.getUserId(), conversationId, request.getMessage().length());
 
         try {
-            // 调用链路：ChatClient → DeepSeekChatModel → HTTP → api.deepseek.com
-            //
-            // prompt()      开始构造一次请求
-            // user(...)     本次的用户消息（system 提示词在 AiConfig 里已设为默认值）
-            // call()        同步阻塞调用（流式用 stream()）
-            // content()     取出纯文本回答
+            // ⚠️ advisors(...) 里的 ChatMemory.CONVERSATION_ID 是必填参数。
+            //    不传的话 MessageChatMemoryAdvisor 会抛 IllegalArgumentException。
+            //    传了之后，advisor 会自动读历史、拼 messages、写回新消息。
             String answer = chatClient.prompt()
                     .user(request.getMessage())
+                    .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
                     .call()
                     .content();
 
             long costMs = (System.nanoTime() - startNanos) / 1_000_000;
-            log.info("AI 对话完成：userId={}, 耗时={}ms, 回答长度={}",
-                    loginUser.getUserId(), costMs, answer == null ? 0 : answer.length());
+            log.info("AI 对话完成：userId={}, conversationId={}, 耗时={}ms, 回答长度={}",
+                    loginUser.getUserId(), conversationId, costMs,
+                    answer == null ? 0 : answer.length());
 
-            return Result.success(answer);
+            return Result.success(new ChatReply(conversationId, answer));
 
         } catch (Exception e) {
-            // ⚠️ 为什么在这里把异常转成 BusinessException(503)：
-            //
-            // 大模型调用失败（网络抖动、限流、余额不足、key 失效）属于【外部依赖故障】，
-            // 不是本系统的 bug，也不是客户端的错。
-            // 如果直接抛出去，会掉进 GlobalExceptionHandler 的兜底分支返回 500，
-            // 语义上变成了"我们的服务坏了"，会把 5xx 监控打脏。
-            //
-            // 用 503 Service Unavailable 表达"依赖的外部服务暂时不可用"最贴切。
-            //
-            // ⚠️ 但完整堆栈必须进日志 —— 否则线上无法区分是 key 失效还是限流。
+            // 大模型调用失败属于外部依赖故障，映射成 503 而不是 500，
+            // 避免把 5xx 服务端故障监控打脏。完整堆栈必须进日志。
             long costMs = (System.nanoTime() - startNanos) / 1_000_000;
-            log.error("AI 对话失败：userId={}, 耗时={}ms", loginUser.getUserId(), costMs, e);
+            log.error("AI 对话失败：userId={}, conversationId={}, 耗时={}ms",
+                    loginUser.getUserId(), conversationId, costMs, e);
             throw new BusinessException(503, "AI 服务暂时不可用，请稍后重试");
         }
+    }
+
+    /**
+     * 决定本次对话使用哪个会话 id。
+     * <p>
+     * 三种情况：
+     * <ol>
+     *   <li>客户端没传 → 生成新会话 {@code u{userId}:{uuid}}</li>
+     *   <li>客户端传了且前缀是自己的 → 沿用（这就是"多轮对话"）</li>
+     *   <li>客户端传了但前缀不是自己的 → 403，防止读别人的会话</li>
+     * </ol>
+     * <p>
+     * ⚠️ 为什么由服务端生成而不是让客户端随便传：
+     * 会话 id 是 ChatMemory 的唯一定位键，谁拿到它谁就能读到那批消息。
+     * 由服务端生成并强制带上用户前缀，才能保证"一个用户的会话只属于他自己"。
+     *
+     * @param loginUser 当前登录用户
+     * @param requested 客户端传来的会话 id（可为空）
+     */
+    private String resolveConversationId(LoginUser loginUser, String requested) {
+        String prefix = "u" + loginUser.getUserId() + USER_PREFIX_SEPARATOR;
+
+        if (!StringUtils.hasText(requested)) {
+            // 新会话。
+            //
+            // ⚠️ 去掉 UUID 的横线：36 字符 → 32 字符。
+            //    Spring AI 官方建表脚本把 conversation_id 定义成 VARCHAR(36)，
+            //    而我们还要加 "u{userId}:" 前缀 —— 带横线时 u1: + 36 = 39 字符会超长，
+            //    插入时报 Data too long for column 'conversation_id'。
+            //    去掉横线后 u1: + 32 = 35 字符（即使按官方 36 也装得下）。
+            return prefix + UUID.randomUUID().toString().replace("-", "");
+        }
+
+        if (!requested.startsWith(prefix)) {
+            // 越权访问别人的会话
+            log.warn("拒绝跨用户访问会话：userId={}, 请求的 conversationId={}",
+                    loginUser.getUserId(), requested);
+            throw new BusinessException(403, "无权访问该会话");
+        }
+
+        return requested;
     }
 }

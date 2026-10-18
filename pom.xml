@@ -207,6 +207,18 @@
             <groupId>org.springframework.ai</groupId>
             <artifactId>spring-ai-starter-model-deepseek</artifactId>
         </dependency>
+        <!--
+    对话记忆的 JDBC 存储。
+
+    作用：把 ChatMemory 的消息存进 MySQL，而不是内存。
+    用内存存储的话，应用一重启所有会话历史就没了。
+
+    ⚠️ 不要写 version —— 由 spring-ai-bom 统一管理。
+-->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-model-chat-memory-repository-jdbc</artifactId>
+        </dependency>
 
         <!-- ==================== 测试 ==================== -->
         <!-- ⚠️ Boot 3 里测试只有这两个，没有 -webmvc-test / -data-redis-test 那些 -->
