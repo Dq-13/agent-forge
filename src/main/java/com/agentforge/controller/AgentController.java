@@ -5,6 +5,7 @@ import com.agentforge.common.Result;
 import com.agentforge.dto.ChatReply;
 import com.agentforge.dto.ChatRequest;
 import com.agentforge.security.LoginUser;
+import com.agentforge.service.ConversationArchiveService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -73,11 +74,16 @@ public class AgentController {
     private final ChatClient chatClient;
     private final ChatMemory chatMemory;
     private final ObjectMapper objectMapper;
+    private final ConversationArchiveService archiveService;
 
-    public AgentController(ChatClient chatClient, ChatMemory chatMemory, ObjectMapper objectMapper) {
+    public AgentController(ChatClient chatClient,
+                           ChatMemory chatMemory,
+                           ObjectMapper objectMapper,
+                           ConversationArchiveService archiveService) {
         this.chatClient = chatClient;
         this.chatMemory = chatMemory;
         this.objectMapper = objectMapper;
+        this.archiveService = archiveService;
     }
 
     // ==================== 同步对话 ====================
@@ -106,11 +112,16 @@ public class AgentController {
                     .chatResponse();
 
             String answer = extractText(response);
+            TokenUsage usage = extractUsage(response);
+
+            // 归档到"给人看"的表（和 ChatMemory 各自独立，见 ConversationArchiveService 注释）
+            archiveQuietly(conversationId, loginUser.getUserId(),
+                    request.getMessage(), answer, usage);
 
             long costMs = (System.nanoTime() - startNanos) / 1_000_000;
             log.info("AI 对话完成：userId={}, conversationId={}, 耗时={}ms, 回答长度={}, token用量={}",
                     loginUser.getUserId(), conversationId, costMs,
-                    answer == null ? 0 : answer.length(), formatUsage(response));
+                    answer == null ? 0 : answer.length(), usage);
 
             return Result.success(new ChatReply(conversationId, answer));
 
@@ -184,6 +195,13 @@ public class AgentController {
         long startNanos = System.nanoTime();
         long[] firstChunkNanos = {0L};
 
+        // 累积全部已推送的分片，用于结束后写入归档表。
+        // ⚠️ 为什么要自己攒：流式接口拿到的是一串文本碎片，
+        //    不攒起来就没法在结束后写出"完整的回答"。
+        // ⚠️ 为什么用 StringBuilder 而不是 String 拼接：
+        //    StringBuilder 是 O(1) 摊还追加；String 每次 += 都新建对象，O(n²)。
+        StringBuilder accumulated = new StringBuilder();
+
         log.info("AI 流式对话开始：userId={}, conversationId={}, 消息长度={}",
                 loginUser.getUserId(), conversationId, request.getMessage().length());
 
@@ -206,6 +224,8 @@ public class AgentController {
                         // 见方法注释：JSON 序列化保证分片里即使有换行也不会破坏 SSE 帧
                         String json = objectMapper.writeValueAsString(chunk);
                         emitter.send(SseEmitter.event().name(EVENT_MESSAGE).data(json));
+                        // 推送成功后再累积，保证归档内容 = 用户确实收到的内容
+                        accumulated.append(chunk);
                     } catch (IOException sendError) {
                         // 客户端断开：抛出去让 Reactor 取消上游订阅，停止继续消耗模型
                         throw new IllegalStateException("SSE 推送失败，客户端可能已断开", sendError);
@@ -216,6 +236,9 @@ public class AgentController {
                     log.error("AI 流式对话失败：conversationId={}, 耗时={}ms",
                             conversationId,
                             (System.nanoTime() - startNanos) / 1_000_000, error);
+                    // ⚠️ 出错时不写归档：
+                    //    否则归档里会出现"一问半答"，用户回看时无法分辨是模型没说完
+                    //    还是系统中断。宁可这次不留记录，也不要留半截脏数据。
                     emitter.completeWithError(error);
                 },
                 // 全部完成
@@ -224,8 +247,15 @@ public class AgentController {
                     long firstMs = firstChunkNanos[0] == 0L
                             ? -1L
                             : (firstChunkNanos[0] - startNanos) / 1_000_000;
-                    log.info("AI 流式对话完成：conversationId={}, 总耗时={}ms, 首字耗时={}ms",
-                            conversationId, costMs, firstMs);
+                    log.info("AI 流式对话完成：conversationId={}, 总耗时={}ms, 首字耗时={}ms, 回答长度={}",
+                            conversationId, costMs, firstMs, accumulated.length());
+
+                    // ⚠️ token 用量传 null：流式接口用的是 .content()，
+                    //    只拿得到文本，拿不到 Usage。要拿用量得改用 .chatResponse()
+                    //    并逐块解析，属于后续优化项。
+                    archiveQuietly(conversationId, loginUser.getUserId(),
+                            request.getMessage(), accumulated.toString(), null);
+
                     emitter.complete();
                 }
         );
@@ -254,7 +284,15 @@ public class AgentController {
         String resolved = resolveConversationId(loginUser, conversationId);
 
         chatMemory.clear(resolved);
-        log.info("已清空会话记忆：userId={}, conversationId={}", loginUser.getUserId(), resolved);
+
+        // ⚠️ 归档表也要删，而且删除失败必须让整个请求失败（和"归档"相反）：
+        //    归档是附加能力，失败可吞；删除是用户的明确意图，
+        //    如果只清了模型的窗口、归档还留着，用户下次查历史会发现"删了又回来了"。
+        //    这里不加 try-catch —— 让异常抛出，事务回滚，返回 500 让用户重试。
+        archiveService.deleteConversation(resolved);
+
+        log.info("已删除会话（记忆 + 归档）：userId={}, conversationId={}",
+                loginUser.getUserId(), resolved);
 
         return Result.<Void>success(null);
     }
@@ -280,28 +318,78 @@ public class AgentController {
     }
 
     /**
-     * 把 token 用量格式化成可读字符串，用于日志。
+     * token 用量快照。
+     * <p>
+     * ⚠️ 为什么用 record 而不是三个散装 Integer：
+     * 三个参数在一起传递时，顺序错了编译器不会报错（都是 Integer），
+     * 而 record 有字段名，{@code usage.promptTokens()} 一目了然。
+     * <p>
+     * 三个字段都可能是 {@code null} —— 不是所有模型/响应都带完整用量。
+     */
+    private record TokenUsage(Integer promptTokens, Integer completionTokens, Integer totalTokens) {
+        @Override
+        public String toString() {
+            return "prompt=" + promptTokens
+                    + ", completion=" + completionTokens
+                    + ", total=" + totalTokens;
+        }
+    }
+
+    /**
+     * 从响应里提取 token 用量。
      * <p>
      * ⚠️ 全程做空值防御：不同模型/供应商返回的 Usage 字段完整性不一样，
      * 有的只有 prompt/completion，有的连 usage 整个都没有。
-     * 日志格式化绝不该因为统计字段缺失而抛异常。
+     * 统计字段缺失绝不该影响主流程 —— 拿不到就返回 null，让调用方处理。
+     *
+     * @return 用量快照；响应或用量缺失时返回 {@code null}
      */
-    private String formatUsage(ChatResponse response) {
+    private TokenUsage extractUsage(ChatResponse response) {
         if (response == null || response.getMetadata() == null) {
-            return "unknown";
+            return null;
         }
         Usage usage = response.getMetadata().getUsage();
         if (usage == null) {
-            return "unknown";
+            return null;
         }
         try {
-            Integer prompt = usage.getPromptTokens();
-            Integer completion = usage.getCompletionTokens();
-            Integer total = usage.getTotalTokens();
-            return String.format("prompt=%s, completion=%s, total=%s", prompt, completion, total);
+            return new TokenUsage(
+                    usage.getPromptTokens(),
+                    usage.getCompletionTokens(),
+                    usage.getTotalTokens());
         } catch (Exception e) {
-            // 统计字段缺失不该影响主流程
-            return "unavailable(" + e.getClass().getSimpleName() + ")";
+            // 某些实现的 getTotalTokens() 会在 prompt/completion 为空时抛异常
+            log.debug("token 用量解析失败，本次不记录：{}", e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 归档一轮对话，失败只记日志、不影响主流程。
+     * <p>
+     * ⚠️ 为什么必须吞掉异常：
+     * 归档是"附加能力"（让用户能回看历史），模型回答才是"主功能"。
+     * 如果归档失败让整个请求抛 503，就是让次要失败压垮主要功能 ——
+     * 用户明明拿到了回答，却因为"历史没存上"而报错。
+     * <p>
+     * ⚠️ 但也绝不能静默吞：必须 log.error 留下堆栈，
+     * 否则归档长期失败你完全不知道（用户会先发现"我的历史少了"）。
+     */
+    private void archiveQuietly(String conversationId, Long userId, String userMessage,
+                                String assistantMessage, TokenUsage usage) {
+        try {
+            archiveService.archiveTurn(
+                    conversationId,
+                    userId,
+                    ConversationArchiveService.buildTitle(userMessage),
+                    userMessage,
+                    assistantMessage,
+                    usage == null ? null : usage.promptTokens(),
+                    usage == null ? null : usage.completionTokens(),
+                    usage == null ? null : usage.totalTokens());
+        } catch (Exception e) {
+            log.error("对话归档失败（不影响本次回答）：conversationId={}, userId={}",
+                    conversationId, userId, e);
         }
     }
 
