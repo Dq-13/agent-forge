@@ -119,6 +119,23 @@ jwt:
   # 第 2 步用 Redis 黑名单补上主动失效能力。
   expiration: ${JWT_EXPIRATION:7200000}
 
+# ---------------- 登录限流（防暴力破解） ----------------
+#
+# 为什么这三个值要可配置而不是写死在代码里：
+# 它们是【业务策略】——上线初期要放宽（怕误伤真实用户），
+# 被攻击时要临时收紧。写死意味着改一次要重新发版。
+#
+# 映射到 LoginLimitProperties（@ConfigurationProperties 前缀 security.login-limit）。
+# 不配置也能启动，因为配置类里给了安全的默认值（5 / 900 / 900）。
+security:
+  login-limit:
+    # 允许的连续失败次数上限
+    max-failures: 5
+    # 失败计数的统计窗口（秒）：15 分钟内累计失败达到上限就锁定
+    window-seconds: 900
+    # 触发上限后的锁定时长（秒）
+    lock-seconds: 900
+
 # ---------------- 接口文档 ----------------
 springdoc:
   swagger-ui:

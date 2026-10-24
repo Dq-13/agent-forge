@@ -20,18 +20,22 @@ public class UserService {
 
     private final UserMapper userMapper;
     private final PasswordEncoder passwordEncoder;
+    private final LoginAttemptService loginAttemptService;
 
     /**
      * 构造器注入。
      * <p>
      * 为什么不用 @Autowired 字段注入：
      * - 字段可以 final，编译器保证不被改
-     * - 单元测试能直接 new UserService(mockMapper, mockEncoder)，不用起 Spring
+     * - 单元测试能直接 new UserService(mockMapper, mockEncoder, mockAttemptService)，不用起 Spring
      * - 若有循环依赖，启动时立刻报错，而不是运行到某个方法才炸
      */
-    public UserService(UserMapper userMapper, PasswordEncoder passwordEncoder) {
+    public UserService(UserMapper userMapper,
+                       PasswordEncoder passwordEncoder,
+                       LoginAttemptService loginAttemptService) {
         this.userMapper = userMapper;
         this.passwordEncoder = passwordEncoder;
+        this.loginAttemptService = loginAttemptService;
     }
 
     /**
@@ -77,6 +81,15 @@ public class UserService {
      * @return 校验通过的用户对象（含 id、username、role）
      */
     public User login(String username, String password) {
+        // 0. ⚠️ 先查是否被锁定 —— 必须放在最前面
+        //
+        //    为什么不能放到密码校验之后：
+        //    BCrypt 一次校验约 50~100ms（这正是它防爆破的本钱）。
+        //    如果锁定期间还允许执行到这里，攻击者就找到了一个
+        //    "用登录接口打我们 CPU" 的免费压力测试入口。
+        //    放在最前面，被锁定后连数据库都不查、BCrypt 也不算。
+        loginAttemptService.checkNotLocked(username);
+
         // 1. 按用户名查
         QueryWrapper<User> wrapper = new QueryWrapper<>();
         wrapper.eq("username", username);
@@ -91,15 +104,26 @@ public class UserService {
         //    攻击者就能用一个字典批量试探，通过错误信息的差异
         //    判断出"哪些用户名是真实存在的"，然后再针对这些账号做密码爆破。
         //    统一提示后，攻击者无法区分这两种情况。
+        //
+        //    ⚠️ 注意：失败计数对【两种失败都记】，这也是防枚举的一部分 ——
+        //       如果只对"密码错误"计数，"用户不存在"就永远不计数，
+        //       攻击者又能通过"是否被限流"反推出用户名是否存在。
         if (user == null) {
+            loginAttemptService.onFailure(username);
             throw new BusinessException(401, "用户名或密码错误");
         }
 
         // 3. 校验密码
         //    matches(明文, 库里的哈希) —— BCrypt 会自动从哈希里取出盐来比对
         if (!passwordEncoder.matches(password, user.getPassword())) {
+            loginAttemptService.onFailure(username);
             throw new BusinessException(401, "用户名或密码错误");
         }
+
+        // 4. 登录成功 → 清空失败计数
+        //    用户手滑几次后最终登进来了，说明他是账号主人，
+        //    不该让旧账继续累积到下次把他锁住。
+        loginAttemptService.onSuccess(username);
 
         return user;
     }
