@@ -111,7 +111,9 @@ spring:
 |---|---|---|---|
 | POST | `/agent/chat` | 对话（带多轮记忆，同步返回） | **是** |
 | POST | `/agent/chat/stream` | 对话（SSE 流式，逐字推送） | **是** |
-| DELETE | `/agent/conversation/{conversationId}` | 清空某个会话的记忆 | **是** |
+| GET | `/agent/conversations` | 我的会话列表（分页，按最后活跃倒序） | **是** |
+| GET | `/agent/conversations/{conversationId}/messages` | 某会话的消息列表（分页，按时间正序） | **是** |
+| DELETE | `/agent/conversation/{conversationId}` | 删除会话（记忆 + 归档一起清） | **是** |
 
 #### 同步对话
 

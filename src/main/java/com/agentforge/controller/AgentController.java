@@ -1,15 +1,21 @@
 package com.agentforge.controller;
 
 import com.agentforge.common.BusinessException;
+import com.agentforge.common.PageResult;
 import com.agentforge.common.Result;
 import com.agentforge.dto.ChatReply;
 import com.agentforge.dto.ChatRequest;
+import com.agentforge.dto.ConversationSummary;
+import com.agentforge.dto.MessageItem;
 import com.agentforge.security.LoginUser;
 import com.agentforge.service.ConversationArchiveService;
+import com.agentforge.service.ConversationQueryService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.memory.ChatMemory;
@@ -19,11 +25,14 @@ import org.springframework.http.MediaType;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.util.StringUtils;
+import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import reactor.core.Disposable;
@@ -36,16 +45,24 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * Agent 对话接口。
  * <p>
- * 三个端点：
+ * 五个端点：
  * <ul>
- *   <li>{@code POST /agent/chat} —— 同步，等模型生成完整回答后一次性返回</li>
- *   <li>{@code POST /agent/chat/stream} —— SSE 流式，逐字推送</li>
- *   <li>{@code DELETE /agent/conversation/{id}} —— 清空某个会话的记忆</li>
+ *   <li>{@code POST /agent/chat} —— 同步对话，等模型生成完整回答后一次性返回</li>
+ *   <li>{@code POST /agent/chat/stream} —— SSE 流式对话，逐字推送</li>
+ *   <li>{@code GET  /agent/conversations} —— 我的会话列表（分页）</li>
+ *   <li>{@code GET  /agent/conversations/{id}/messages} —— 某会话的消息（分页）</li>
+ *   <li>{@code DELETE /agent/conversation/{id}} —— 删除某个会话（记忆 + 归档）</li>
  * </ul>
  * <p>
- * ⚠️ 三个端点都不在白名单里，必须携带有效 token。
+ * ⚠️ 五个端点都不在白名单里，必须携带有效 token。
+ * <p>
+ * ⚠️ 类上加 {@code @Validated} 的原因：
+ * 只有它能激活【方法参数】上的 {@code @Min/@Max} 校验（如分页参数）。
+ * 不加的话，请求体上的 {@code @Valid} 照样生效，但 URL 参数上的约束会被静默忽略 ——
+ * 这是个很容易漏的地方（"我明明写了 @Max(100) 怎么没生效"）。
  */
 @Slf4j
+@Validated
 @Tag(name = "Agent", description = "AI 智能体对话")
 @RestController
 @RequestMapping("/agent")
@@ -75,15 +92,18 @@ public class AgentController {
     private final ChatMemory chatMemory;
     private final ObjectMapper objectMapper;
     private final ConversationArchiveService archiveService;
+    private final ConversationQueryService queryService;
 
     public AgentController(ChatClient chatClient,
                            ChatMemory chatMemory,
                            ObjectMapper objectMapper,
-                           ConversationArchiveService archiveService) {
+                           ConversationArchiveService archiveService,
+                           ConversationQueryService queryService) {
         this.chatClient = chatClient;
         this.chatMemory = chatMemory;
         this.objectMapper = objectMapper;
         this.archiveService = archiveService;
+        this.queryService = queryService;
     }
 
     // ==================== 同步对话 ====================
@@ -262,6 +282,66 @@ public class AgentController {
 
         upstream.set(subscription);
         return emitter;
+    }
+
+    // ==================== 会话查询 ====================
+
+    /**
+     * 我的会话列表（按最后活跃时间倒序）。
+     * <p>
+     * ⚠️ 用 user_id 过滤，而不是从 conversationId 前缀推：
+     * 前者能直接命中 {@code idx_user_update(user_id, update_time)} 索引，
+     * 后者要靠 {@code LIKE 'u1:%'}，语义也更脆弱。
+     *
+     * @param page 页码，从 1 开始
+     * @param size 每页条数，最大 100（Service 层还会再兜一次）
+     */
+    @Operation(summary = "我的会话列表", description = "需要带 Authorization: Bearer <token>")
+    @GetMapping("/conversations")
+    public Result<PageResult<ConversationSummary>> listConversations(
+            @RequestParam(defaultValue = "1") @Min(value = 1, message = "页码从 1 开始") int page,
+            @RequestParam(defaultValue = "20")
+            @Min(value = 1, message = "每页至少 1 条")
+            @Max(value = ConversationQueryService.MAX_PAGE_SIZE, message = "每页最多 100 条") int size) {
+
+        LoginUser loginUser = currentUser();
+        PageResult<ConversationSummary> result = queryService.listByUser(loginUser.getUserId(), page, size);
+
+        log.debug("查询会话列表：userId={}, page={}, size={}, total={}",
+                loginUser.getUserId(), page, size, result.getTotal());
+
+        return Result.success(result);
+    }
+
+    /**
+     * 某个会话下的消息列表（按时间正序）。
+     * <p>
+     * ⚠️ 必须先做归属校验（复用 {@link #resolveConversationId}）：
+     * 否则用户 A 拿到 B 的 conversationId 就能读 B 的完整对话 ——
+     * 这比"通过模型间接泄露"更直接、更严重。
+     *
+     * @param conversationId 会话 id（形如 u1:xxxx）
+     */
+    @Operation(summary = "会话消息列表", description = "需要带 Authorization: Bearer <token>")
+    @GetMapping("/conversations/{conversationId}/messages")
+    public Result<PageResult<MessageItem>> listMessages(
+            @PathVariable String conversationId,
+            @RequestParam(defaultValue = "1") @Min(value = 1, message = "页码从 1 开始") int page,
+            @RequestParam(defaultValue = "20")
+            @Min(value = 1, message = "每页至少 1 条")
+            @Max(value = ConversationQueryService.MAX_PAGE_SIZE, message = "每页最多 100 条") int size) {
+
+        LoginUser loginUser = currentUser();
+
+        // 归属校验：前缀不是自己的直接 403
+        String resolved = resolveConversationId(loginUser, conversationId);
+
+        PageResult<MessageItem> result = queryService.listMessages(resolved, page, size);
+
+        log.debug("查询会话消息：userId={}, conversationId={}, total={}",
+                loginUser.getUserId(), resolved, result.getTotal());
+
+        return Result.success(result);
     }
 
     // ==================== 会话清理 ====================
