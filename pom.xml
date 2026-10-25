@@ -118,6 +118,20 @@
             <artifactId>spring-boot-starter-data-redis</artifactId>
         </dependency>
 
+        <!-- ==================== 运维监控 ==================== -->
+        <!--
+            Actuator 提供 /actuator/health、/actuator/info、/actuator/metrics 等端点。
+
+            ⚠️ 只引依赖是不够的，必须配 management.endpoints.web.exposure.include，
+               否则默认只暴露 /actuator/health，其他端点全是 404。
+               而且反过来也要小心：把 expose 写成 "*" 是最常见的生产事故来源 ——
+               /actuator/env 会打出全部环境变量（含数据库密码）。
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+
         <!-- ==================== 数据库驱动 ==================== -->
         <dependency>
             <groupId>com.mysql</groupId>

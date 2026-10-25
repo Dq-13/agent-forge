@@ -136,6 +136,41 @@ security:
     # 触发上限后的锁定时长（秒）
     lock-seconds: 900
 
+# ---------------- 运维监控（Actuator） ----------------
+#
+# ⚠️ 为什么只暴露 health 和 info：
+#    把 expose 写成 "*" 是最常见的生产事故来源 ——
+#      /actuator/env      → 打出全部环境变量（含 DB 密码、JWT 密钥、DeepSeek Key）
+#      /actuator/beans    → 打出所有 Bean 及其依赖关系（泄露内部结构）
+#      /actuator/heapdump → 直接下载堆内存快照，可从里面挖出密钥
+#    只开"探活用得到的那两个"，其余一律不开。
+#
+# ⚠️ show-details 为什么是 never：
+#    它会输出数据库连接串、Redis 地址、磁盘路径等细节。
+#    排障时临时改 when-authorized（配合已登录用户）或通过本地直连查看，不要长期开着。
+management:
+  endpoints:
+    web:
+      exposure:
+        # 只暴露这两个；不加 * 号
+        include: health,info
+  endpoint:
+    health:
+      show-details: never
+      # 探活不要因为"磁盘剩 10% 空间"就返回 DOWN，否则负载均衡会把实例摘掉
+      probes:
+        enabled: true
+  info:
+    env:
+      enabled: true
+
+# ---------------- 应用元信息（显示在 /actuator/info） ----------------
+info:
+  app:
+    name: agent-forge
+    description: AI 智能体平台
+    java: 17
+
 # ---------------- 接口文档 ----------------
 springdoc:
   swagger-ui:

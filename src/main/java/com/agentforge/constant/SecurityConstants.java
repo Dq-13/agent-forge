@@ -37,7 +37,12 @@ public final class SecurityConstants {
             "/swagger-ui/**",
             "/v3/api-docs/**",
             "/swagger-resources/**",
-            "/webjars/**"
+            "/webjars/**",
+
+            // 运维探活（K8s / Docker healthcheck / 负载均衡器都要能免登录访问）
+            // ⚠️ 只放行 health —— /actuator/env、/actuator/beans 这类必须锁死，
+            //    env 会打出全部环境变量（含数据库密码）
+            "/actuator/health"
     };
 
     /**
