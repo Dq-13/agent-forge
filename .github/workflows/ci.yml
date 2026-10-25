@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+  workflow_dispatch:        # 允许在 Actions 页面手动触发
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          # 缓存 ~/.m2，后续构建能省几十秒
+          cache: maven
+
+      # ⚠️ 只跑【纯单元测试】：
+      #    AgentForgeApplicationTests 是 @SpringBootTest，启动完整上下文需要
+      #    MySQL + Redis + 一组环境变量。CI 里没起这些服务，跑它会失败。
+      #    做法：用 -Dtest= 精确指定，而不是笼统的 mvn test。
+      #    要跑集成测试得用 Testcontainers 或 service containers，属于后续工作。
+      - name: 单元测试
+        run: |
+          mvn -B -q test \
+            -Dtest='JwtUtilsTest,LoginAttemptServiceTest,UserServiceTest,ConversationArchiveServiceTest' \
+            -DfailIfNoTests=false
+
+      # ⚠️ 这一步验证的是"能不能打成一个可运行的 jar"，
+      #    和上一步的测试是两件事：测试过不代表打包过（比如资源文件缺失）。
+      - name: 打包（跳过测试）
+        run: mvn -B -q -DskipTests package
+
+      - name: 上传 jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-forge-jar
+          path: target/*.jar
+          retention-days: 7
+          if-no-files-found: error
