@@ -1,6 +1,5 @@
 package com.agentforge.service;
 
-import com.agentforge.entity.User;
 import com.agentforge.mapper.UserMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -95,13 +94,16 @@ public class TokenVersionService {
             }
         }
 
-        User user = userMapper.selectById(userId);
-        if (user == null) {
-            // 用户不存在或已被逻辑删除（@TableLogic 会给查询自动加 deleted = 0）
+        // ⚠️ 只查 token_version 这一列，不用 selectById：
+        //    这里是"每个请求一次"的最热路径（缓存未命中时），
+        //    查 1 列比查 8 列省网络传输和对象映射，也不会把密码哈希读进内存。
+        Integer version = userMapper.selectTokenVersionById(userId);
+        if (version == null) {
+            // 用户不存在或已被逻辑删除（SQL 里显式带了 deleted = 0）
+            // → 调用方拿到 null，按"认证失败"处理
             return null;
         }
 
-        Integer version = (user.getTokenVersion() == null) ? 0 : user.getTokenVersion();
         redis.opsForValue().set(key, String.valueOf(version), CACHE_TTL);
         return version;
     }

@@ -3,6 +3,7 @@ package com.agentforge.mapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.agentforge.entity.User;
 import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
 /**
@@ -41,6 +42,32 @@ public interface UserMapper extends BaseMapper<User> {
             """)
     int updatePasswordAndBumpVersion(@Param("id") Long id,
                                      @Param("password") String password);
+
+    /**
+     * 只查询令牌版本号这一列。
+     * <p>
+     * ⚠️ 为什么不用 {@code selectById(id)}：
+     * <ol>
+     *   <li><b>这条查询的频率是"每个请求一次"</b>（缓存未命中时），
+     *       是全项目最热的 SQL。查 8 列和查 1 列的网络传输与对象映射开销差一个量级</li>
+     *   <li><b>不应该读密码哈希</b>：{@code selectById} 会把 {@code password} 一起查出来，
+     *       哪怕只是读进内存后丢掉。高频路径上不该碰敏感字段</li>
+     *   <li>语义明确：调用方一看就知道只需要一个整数</li>
+     * </ol>
+     * <p>
+     * ⚠️ 必须手写 {@code deleted = 0}：这是注解 SQL，
+     * MyBatis-Plus 的 {@code @TableLogic} 只会改写它自己生成的方法，不会改写这里。
+     * <p>
+     * ⚠️ 返回值可能为 null —— 用户不存在或已被逻辑删除时没有匹配行。
+     * 调用方必须把 null 当作"认证失败"处理。
+     */
+    @Select("""
+            SELECT token_version
+              FROM user
+             WHERE id = #{id}
+               AND deleted = 0
+            """)
+    Integer selectTokenVersionById(@Param("id") Long id);
 
     /**
      * 只把令牌版本号 +1（用于"强制下线"这类场景，后续需要时使用）。
