@@ -39,6 +39,7 @@ import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 
 import java.io.IOException;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -128,6 +129,11 @@ public class AgentController {
             ChatResponse response = chatClient.prompt()
                     .user(request.getMessage())
                     .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
+                    // ⚠️ 把当前用户 id 传给工具（不是传给模型）：
+                    //    toolContext 里的内容【不会出现在给模型的 schema 里】，
+                    //    模型既看不到也伪造不了 userId。
+                    //    who_am_i 这类工具靠它拿到"当前是谁在问"。
+                    .toolContext(Map.of("userId", loginUser.getUserId()))
                     .call()
                     .chatResponse();
 
@@ -228,6 +234,8 @@ public class AgentController {
         Flux<String> contentFlux = chatClient.prompt()
                 .user(request.getMessage())
                 .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
+                // 同同步接口：把登录用户 id 传给工具（ToolContext，不进模型上下文）
+                .toolContext(Map.of("userId", loginUser.getUserId()))
                 .stream()
                 .content();
 

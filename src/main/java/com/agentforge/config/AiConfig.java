@@ -1,5 +1,6 @@
 package com.agentforge.config;
 
+import com.agentforge.tool.ToolRegistry;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
 import org.springframework.ai.chat.memory.ChatMemory;
@@ -97,6 +98,7 @@ public class AiConfig {
                 .build();
     }
 
+
     /**
      * 构建整个应用共用的 ChatClient。
      * <p>
@@ -108,14 +110,22 @@ public class AiConfig {
      * ⚠️ 但前提是调用时必须传 {@code ChatMemory.CONVERSATION_ID} 参数，
      * 否则 advisor 会抛 IllegalArgumentException —— 它没有默认会话 id。
      *
-     * @param builder    由 Spring AI 自动配置提供，已绑定 DeepSeek 模型
-     * @param chatMemory 本类上面声明的 Bean，底层存储是 MySQL（JDBC）
+     * @param builder      由 Spring AI 自动配置提供，已绑定 DeepSeek 模型
+     * @param chatMemory   本类上面声明的 Bean，底层存储是 MySQL（JDBC）
+     * @param toolRegistry 工具注册中心，汇总所有 {@code @Tool} 方法
      */
     @Bean
-    public ChatClient chatClient(ChatClient.Builder builder, ChatMemory chatMemory) {
+    public ChatClient chatClient(ChatClient.Builder builder,
+                                 ChatMemory chatMemory,
+                                 ToolRegistry toolRegistry) {
         return builder
                 .defaultSystem(DEFAULT_SYSTEM_PROMPT)
                 .defaultAdvisors(MessageChatMemoryAdvisor.builder(chatMemory).build())
+                // ⚠️ 把工具清单交给 ChatClient：
+                //    注册之后，每次请求都会把工具的【名称 + 描述 + 参数 schema】
+                //    一起发给模型，模型才知道"我有哪些能力"。
+                //    不注册的话，@Tool 方法只是普通 Bean 方法，模型完全看不见。
+                .defaultToolCallbacks(toolRegistry.all())
                 .build();
     }
 }
