@@ -7,6 +7,7 @@ import com.agentforge.mapper.UserMapper;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 用户服务：注册、登录、查询。
@@ -21,21 +22,24 @@ public class UserService {
     private final UserMapper userMapper;
     private final PasswordEncoder passwordEncoder;
     private final LoginAttemptService loginAttemptService;
+    private final TokenVersionService tokenVersionService;
 
     /**
      * 构造器注入。
      * <p>
      * 为什么不用 @Autowired 字段注入：
      * - 字段可以 final，编译器保证不被改
-     * - 单元测试能直接 new UserService(mockMapper, mockEncoder, mockAttemptService)，不用起 Spring
+     * - 单元测试能直接 new UserService(mockMapper, mockEncoder, mockAttemptService, mockVersionService)，不用起 Spring
      * - 若有循环依赖，启动时立刻报错，而不是运行到某个方法才炸
      */
     public UserService(UserMapper userMapper,
                        PasswordEncoder passwordEncoder,
-                       LoginAttemptService loginAttemptService) {
+                       LoginAttemptService loginAttemptService,
+                       TokenVersionService tokenVersionService) {
         this.userMapper = userMapper;
         this.passwordEncoder = passwordEncoder;
         this.loginAttemptService = loginAttemptService;
+        this.tokenVersionService = tokenVersionService;
     }
 
     /**
@@ -126,6 +130,59 @@ public class UserService {
         loginAttemptService.onSuccess(username);
 
         return user;
+    }
+
+    /**
+     * 修改密码。
+     * <p>
+     * ⚠️ 三个安全要点：
+     * <ol>
+     *   <li><b>必须校验原密码</b>：token 可能被盗，改密码这种敏感操作要再证明一次身份</li>
+     *   <li><b>新密码不能和原密码相同</b>：否则"改密码"可以完全不改变安全性，
+     *       而用户会误以为自己已经止损了</li>
+     *   <li><b>密码和令牌版本号在同一条 SQL 里更新</b>：见 UserMapper 的注释 ——
+     *       分成两步会出现"密码已改但旧 token 还有效"的危险中间态</li>
+     * </ol>
+     *
+     * @param userId      当前登录用户（来自 token，不是客户端传的）
+     * @param oldPassword 原密码
+     * @param newPassword 新密码
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public void changePassword(Long userId, String oldPassword, String newPassword) {
+        User user = userMapper.selectById(userId);
+        if (user == null) {
+            throw new BusinessException(404, "用户不存在");
+        }
+
+        // 1. 校验原密码
+        if (!passwordEncoder.matches(oldPassword, user.getPassword())) {
+            // ⚠️ 提示写"原密码错误"而不是"密码错误"：
+            //    这里是已登录用户的敏感操作，不是登录接口，不存在用户名枚举问题，
+            //    明确的提示对用户体验更好。
+            throw new BusinessException(401, "原密码错误");
+        }
+
+        // 2. 新密码不能与原密码相同
+        if (passwordEncoder.matches(newPassword, user.getPassword())) {
+            throw new BusinessException(400, "新密码不能与原密码相同");
+        }
+
+        // 3. 原子更新：改密码 + 版本号 +1（之前签发的所有 token 立刻失效）
+        int updated = userMapper.updatePasswordAndBumpVersion(userId, passwordEncoder.encode(newPassword));
+        if (updated != 1) {
+            // 并发场景下用户可能刚被删除；走到这里说明状态已变，让用户重试
+            throw new BusinessException(500, "修改密码失败，请稍后重试");
+        }
+
+        // 4. 删除版本号缓存 —— 下一次请求会从数据库读到新值
+        //    ⚠️ 必须在数据库更新成功之后调用，否则会"删了又被旧值填充"
+        tokenVersionService.invalidate(userId);
+
+        // 5. ⚠️ 顺手清掉登录失败计数：
+        //    用户刚证明了自己知道原密码，说明是本人，
+        //    没必要让他继续背着历史失败的账（否则改完密码反而可能被锁住）。
+        loginAttemptService.onSuccess(user.getUsername());
     }
 
     /**

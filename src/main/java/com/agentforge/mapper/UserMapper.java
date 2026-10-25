@@ -2,6 +2,8 @@ package com.agentforge.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.agentforge.entity.User;
+import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Update;
 
 /**
  * 用户 Mapper。
@@ -9,9 +11,45 @@ import com.agentforge.entity.User;
  * 继承 BaseMapper 就自动获得常用 CRUD：
  * insert / deleteById / updateById / selectById / selectList / selectCount / selectPage ...
  * <p>
- * 现在不需要写任何方法 —— 第 1 步的查询用 QueryWrapper 就够了。
- * 等以后需要复杂 SQL（多表关联、统计聚合）时，再在这里加方法或写 XML。
+ * ⚠️ 下面两个方法为什么不用 {@code updateById(entity)}：
+ * 因为要做 {@code token_version = token_version + 1} 这种
+ * <b>「基于当前值的自增」</b>。如果用 {@code updateById}，
+ * 得先 {@code selectById} 读出旧值、+1、再写回 —— 这是典型的
+ * 「先读后写」竞态：两个并发请求都读到 0，都写 1，最终只加了一次。
+ * 交给数据库做 {@code SET token_version = token_version + 1} 才是原子的。
  */
 public interface UserMapper extends BaseMapper<User> {
 
+    /**
+     * 修改密码，同时把令牌版本号 +1（让之前签发的 token 全部失效）。
+     * <p>
+     * ⚠️ 密码和版本号必须在【同一条 SQL】里更新：
+     * 分两条的话，只要第二条失败，就会出现"密码已改但旧 token 还有效"的
+     * 危险中间态 —— 而这恰恰是改密码最需要保证的时刻。
+     * <p>
+     * ⚠️ 显式带 {@code deleted = 0}：这是手写 SQL，MyBatis-Plus 的
+     * {@code @TableLogic} 只会自动改写它自己生成的方法，不会改写这里的注解 SQL。
+     *
+     * @return 受影响行数。0 表示用户不存在或已逻辑删除
+     */
+    @Update("""
+            UPDATE user
+               SET password = #{password},
+                   token_version = token_version + 1
+             WHERE id = #{id}
+               AND deleted = 0
+            """)
+    int updatePasswordAndBumpVersion(@Param("id") Long id,
+                                     @Param("password") String password);
+
+    /**
+     * 只把令牌版本号 +1（用于"强制下线"这类场景，后续需要时使用）。
+     */
+    @Update("""
+            UPDATE user
+               SET token_version = token_version + 1
+             WHERE id = #{id}
+               AND deleted = 0
+            """)
+    int bumpTokenVersion(@Param("id") Long id);
 }

@@ -2,6 +2,7 @@ package com.agentforge.filter;
 
 import com.agentforge.constant.SecurityConstants;
 import com.agentforge.security.LoginUser;
+import com.agentforge.service.TokenVersionService;
 import com.agentforge.utils.JwtUtils;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -43,11 +44,15 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
     private final JwtUtils jwtUtils;
     private final RedisTemplate<String, Object> redisTemplate;
+    private final TokenVersionService tokenVersionService;
 
     /** 构造器注入 */
-    public JwtAuthenticationFilter(JwtUtils jwtUtils, RedisTemplate<String, Object> redisTemplate) {
+    public JwtAuthenticationFilter(JwtUtils jwtUtils,
+                                   RedisTemplate<String, Object> redisTemplate,
+                                   TokenVersionService tokenVersionService) {
         this.jwtUtils = jwtUtils;
         this.redisTemplate = redisTemplate;
+        this.tokenVersionService = tokenVersionService;
     }
 
     @Override
@@ -112,20 +117,40 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 String username = jwtUtils.getUsernameFromToken(token);
                 String role = jwtUtils.getRoleFromToken(token);
 
-                // 把身份信息封装成 LoginUser（UserDetails 实现），作为 principal。
-                // "ROLE_" 前缀的拼接逻辑在 LoginUser 构造器里，这里不用关心。
-                LoginUser loginUser = new LoginUser(userId, username, role);
+                // ---------- 4.1 校验令牌版本（改密码后旧 token 立即失效）----------
+                //
+                // ⚠️ 为什么要在验签之后再查一次库/缓存：
+                //    JWT 的签名只能证明「这个 token 是我签发的、没被改过」，
+                //    证明不了「它现在还有效」。改密码、强制下线这类操作
+                //    需要在服务端有"作废"的能力，而 JWT 本身不提供。
+                //    版本号就是最小的作废机制：token 里带 tv，库里存当前值，不相等即作废。
+                //
+                // ⚠️ 版本号取不到（用户被删）或 token 里没有 tv（功能上线前签发的老 token）
+                //    一律按"失效"处理 —— 宁要求重新登录，不放行可疑 token。
+                Integer tokenVersion = jwtUtils.getTokenVersionFromToken(token);
+                Integer currentVersion = tokenVersionService.currentVersion(userId);
 
-                // 构造已认证的 Authentication 对象。
-                // 三个部分的填充：
-                //   principal   = loginUser（主体，Controller 靠它拿 userId）
-                //   credentials = null（JWT 场景不需要密码）
-                //   authorities = loginUser.getAuthorities()（权限列表，供 hasRole 判断）
-                UsernamePasswordAuthenticationToken authentication =
-                        new UsernamePasswordAuthenticationToken(
-                                loginUser, null, loginUser.getAuthorities());
+                if (tokenVersion == null || currentVersion == null
+                        || !currentVersion.equals(tokenVersion)) {
+                    log.warn("令牌版本已失效，不设置身份：uri={}, tokenVersion={}, currentVersion={}",
+                            requestUri, tokenVersion, currentVersion);
+                    // 不写 SecurityContext → 后面的 AuthorizationFilter 判定为未认证 → 401
+                } else {
+                    // 把身份信息封装成 LoginUser（UserDetails 实现），作为 principal。
+                    // "ROLE_" 前缀的拼接逻辑在 LoginUser 构造器里，这里不用关心。
+                    LoginUser loginUser = new LoginUser(userId, username, role);
 
-                SecurityContextHolder.getContext().setAuthentication(authentication);
+                    // 构造已认证的 Authentication 对象。
+                    // 三个部分的填充：
+                    //   principal   = loginUser（主体，Controller 靠它拿 userId）
+                    //   credentials = null（JWT 场景不需要密码）
+                    //   authorities = loginUser.getAuthorities()（权限列表，供 hasRole 判断）
+                    UsernamePasswordAuthenticationToken authentication =
+                            new UsernamePasswordAuthenticationToken(
+                                    loginUser, null, loginUser.getAuthorities());
+
+                    SecurityContextHolder.getContext().setAuthentication(authentication);
+                }
             }
             // 如果 isTokenExpired 返回 true，就不设置 Authentication。
             // 放行后由 AuthorizationFilter 判定为「未认证」→ 401。

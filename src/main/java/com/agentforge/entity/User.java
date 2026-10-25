@@ -47,6 +47,22 @@ public class User {
     private String role;
 
     /**
+     * 令牌版本号：修改密码时 +1。
+     * <p>
+     * ⚠️ 它解决的是「改密码后旧 token 仍然有效」这个安全缺口：
+     * 签发 token 时把当前版本号写进 payload（claim "tv"），
+     * 每次请求校验 token 里的版本号是否等于库里的当前值 —— 不等就拒绝。
+     * <p>
+     * ⚠️ 为什么不用「把旧 token 加入黑名单」的方式：
+     * 黑名单要求你知道"这个用户一共签发过多少 token"，而 JWT 是无状态的，
+     * 服务端根本没记录。版本号只用一个整数就实现了"一次性作废该用户的全部 token"。
+     * <p>
+     * ⚠️ 为什么加在 user 表而不是单独建表：
+     * 它是"用户的一个属性"，一对一，加列最简单。
+     */
+    private Integer tokenVersion;
+
+    /**
      * 逻辑删除标记：0 未删除 / 1 已删除。
      *
      * @TableLogic 让 MyBatis-Plus 自动改写 SQL：

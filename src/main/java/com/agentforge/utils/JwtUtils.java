@@ -79,23 +79,28 @@ public class JwtUtils {
     /**
      * 签发 token。
      *
-     * @param userId   用户 id
-     * @param username 用户名，放在标准声明 sub（subject）里
-     * @param role     角色
+     * @param userId       用户 id
+     * @param username     用户名，放在标准声明 sub（subject）里
+     * @param role         角色
+     * @param tokenVersion 令牌版本号（改密码时 +1，旧 token 立即失效）；为 null 按 0 处理
      * @return 三段式 JWT 字符串
      */
-    public String generateToken(Long userId, String username, String role) {
+    public String generateToken(Long userId, String username, String role, Integer tokenVersion) {
         Date now = new Date();
         Date expireDate = new Date(now.getTime() + expiration);
+        // ⚠️ 版本号允许为 null：老数据/新建对象可能没赋值。
+        //    统一按 0 处理，避免 payload 里出现 null 导致后续 get("tv", Integer.class) 拿不到值。
+        int version = (tokenVersion == null) ? 0 : tokenVersion;
 
         return Jwts.builder()
-                .subject(username)          // 标准声明 sub：主体
-                .claim("userId", userId)    // 自定义声明
-                .claim("role", role)        // 自定义声明
-                .issuedAt(now)              // 标准声明 iat：签发时间
-                .expiration(expireDate)     // 标准声明 exp：过期时间
-                .signWith(getSigningKey())  // 用密钥签名（算法由 key 长度自动推断为 HS256）
-                .compact();                 // 压缩成最终字符串
+                .subject(username)              // 标准声明 sub：主体
+                .claim("userId", userId)        // 自定义声明
+                .claim("role", role)            // 自定义声明
+                .claim("tv", version)           // 自定义声明：令牌版本号，用于改密码后作废旧 token
+                .issuedAt(now)                  // 标准声明 iat：签发时间
+                .expiration(expireDate)         // 标准声明 exp：过期时间
+                .signWith(getSigningKey())      // 用密钥签名（算法由 key 长度自动推断）
+                .compact();                     // 压缩成最终字符串
     }
 
     /**
@@ -139,6 +144,17 @@ public class JwtUtils {
      */
     public String getRoleFromToken(String token) {
         return getClaimsFromToken(token).get("role", String.class);
+    }
+
+    /**
+     * 取令牌版本号（claim "tv"）。
+     * <p>
+     * ⚠️ 返回值可能为 null —— 在这个功能上线【之前】签发的 token 里没有 "tv"，
+     * 调用方必须把 null 当作"版本不匹配"处理（即要求重新登录）。
+     * 这是一次性的兼容代价：上线后旧 token 全部失效。
+     */
+    public Integer getTokenVersionFromToken(String token) {
+        return getClaimsFromToken(token).get("tv", Integer.class);
     }
 
     /**

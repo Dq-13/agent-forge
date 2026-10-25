@@ -2,6 +2,7 @@ package com.agentforge.controller;
 
 import com.agentforge.common.BusinessException;
 import com.agentforge.common.Result;
+import com.agentforge.dto.ChangePasswordRequest;
 import com.agentforge.dto.LoginRequest;
 import com.agentforge.dto.LoginResponse;
 import com.agentforge.dto.RegisterRequest;
@@ -85,7 +86,10 @@ public class AuthController {
         User user = userService.login(request.getUsername(), request.getPassword());
 
         // 2. 签发 token
-        String token = jwtUtils.generateToken(user.getId(), user.getUsername(), user.getRole());
+        //    ⚠️ 第四个参数是令牌版本号：改密码时该值会 +1，
+        //    于是之前签发的所有 token 在过滤器里校验失败，自动失效。
+        String token = jwtUtils.generateToken(
+                user.getId(), user.getUsername(), user.getRole(), user.getTokenVersion());
 
         // 3. 组装响应（不含密码）
         LoginResponse response = new LoginResponse(
@@ -168,6 +172,33 @@ public class AuthController {
         }
 
         return Result.success("登出成功", null);
+    }
+
+    /**
+     * 修改密码。
+     * <p>
+     * ⚠️ 修改成功后，该用户【之前签发的所有 token 立即失效】——
+     * 包括当前这个正在用的 token。用户需要重新登录。
+     * <p>
+     * ⚠️ 为什么这是正确的行为（而不是"保持当前会话有效"）：
+     * 改密码的典型动机就是"我怀疑账号被盗"。如果当前 token 还能继续用，
+     * 攻击者手里那个 token 也可能还能用 —— 那这次改密码就没达到目的。
+     * 代价是用户要重新登录一次，这个代价远小于"账号仍被入侵"。
+     */
+    @Operation(summary = "修改密码",
+            description = "需要带 Authorization 头；成功后所有已签发的 token 都会失效，需重新登录")
+    @PostMapping("/password")
+    public Result<Void> changePassword(@Valid @RequestBody ChangePasswordRequest request) {
+        // 当前登录用户 —— 来自 token，不是客户端传的
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        LoginUser loginUser = (LoginUser) authentication.getPrincipal();
+
+        userService.changePassword(loginUser.getUserId(),
+                request.getOldPassword(), request.getNewPassword());
+
+        log.info("密码已修改，该用户此前签发的 token 全部失效：userId={}", loginUser.getUserId());
+
+        return Result.<Void>success(null);
     }
 
     /**
