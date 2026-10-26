@@ -70,6 +70,25 @@ public interface UserMapper extends BaseMapper<User> {
     Integer selectTokenVersionById(@Param("id") Long id);
 
     /**
+     * 只查询用户名和角色（供 who_am_i 工具使用）。
+     * <p>
+     * ⚠️ 为什么不用 {@code selectById}：
+     * 该工具只需要 username 和 role，而 {@code selectById} 会把 password 哈希一起读出来。
+     * 工具是"暴露给模型的能力"，调用方（模型）不可信 ——
+     * 这条路径上不该让密码哈希进入内存。
+     * <p>
+     * ⚠️ 手写 SQL 必须显式带 {@code deleted = 0}（注解 SQL 不受 @TableLogic 改写）。
+     * 返回值可能为 null（用户不存在或已逻辑删除）。
+     */
+    @Select("""
+            SELECT username, role
+              FROM user
+             WHERE id = #{id}
+               AND deleted = 0
+            """)
+    User selectProfileById(@Param("id") Long id);
+
+    /**
      * 只把令牌版本号 +1（用于"强制下线"这类场景，后续需要时使用）。
      */
     @Update("""

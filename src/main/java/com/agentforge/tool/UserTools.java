@@ -57,7 +57,10 @@ public class UserTools implements AgentTool {
             throw new IllegalStateException("缺少当前用户上下文（userId），无法查询个人信息");
         }
 
-        User user = userMapper.selectById(userId);
+        // ⚠️ 只查 username / role 两列，不用 selectById：
+        //    这里不需要（也不应该）把 password 哈希读进内存 ——
+        //    工具是暴露给模型的路径，调用方完全不可信。
+        User user = userMapper.selectProfileById(userId);
         if (user == null) {
             return "未找到当前登录用户的记录";
         }

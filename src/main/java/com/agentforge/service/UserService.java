@@ -25,11 +25,26 @@ public class UserService {
     private final TokenVersionService tokenVersionService;
 
     /**
+     * 「用户不存在」分支使用的假哈希。
+     * <p>
+     * ⚠️ 它唯一的用途是<b>消耗时间</b>，不用于校验任何密码。
+     * 见 {@link #login} 里的说明：如果用户不存在时直接返回，
+     * 响应会比"密码错误"快 50~100ms，攻击者拿秒表就能区分两种失败 ——
+     * 这叫时间侧信道，提示文字统一了也照样泄露用户名是否存在。
+     * <p>
+     * ⚠️ 为什么在构造器里现场 {@code encode} 而不是硬编码一个哈希字符串：
+     * 硬编码的哈希如果格式不合法（长度、salt 编码不对），BCrypt 会直接返回 false
+     * 而不做真正的哈希计算 —— 那样"消耗时间"的目的就落空了，而且极难发现。
+     * 现场生成保证格式与 cost 因子和真实密码完全一致。
+     */
+    private final String dummyPasswordHash;
+
+    /**
      * 构造器注入。
      * <p>
      * 为什么不用 @Autowired 字段注入：
      * - 字段可以 final，编译器保证不被改
-     * - 单元测试能直接 new UserService(mockMapper, mockEncoder, mockAttemptService, mockVersionService)，不用起 Spring
+     * - 单元测试能直接 new UserService(...)，不用起 Spring
      * - 若有循环依赖，启动时立刻报错，而不是运行到某个方法才炸
      */
     public UserService(UserMapper userMapper,
@@ -40,6 +55,8 @@ public class UserService {
         this.passwordEncoder = passwordEncoder;
         this.loginAttemptService = loginAttemptService;
         this.tokenVersionService = tokenVersionService;
+        // 启动时算一次（约 50~100ms），之后复用
+        this.dummyPasswordHash = passwordEncoder.encode("agent-forge-timing-equalizer");
     }
 
     /**
@@ -113,6 +130,14 @@ public class UserService {
         //       如果只对"密码错误"计数，"用户不存在"就永远不计数，
         //       攻击者又能通过"是否被限流"反推出用户名是否存在。
         if (user == null) {
+            // ⚠️ 跑一次真实的 BCrypt 比对，让"用户不存在"和"密码错误"的耗时接近。
+            //
+            //    不这么做的后果：用户不存在时查库后立刻返回（约 2ms），
+            //    密码错误时要跑 BCrypt（约 60ms）—— 差 30 倍，
+            //    攻击者用响应时间就能判断用户名是否存在，提示文字统一也没用。
+            //
+            //    这里的结果一定为 false，所以不需要判断返回值。
+            passwordEncoder.matches(password, dummyPasswordHash);
             loginAttemptService.onFailure(username);
             throw new BusinessException(401, "用户名或密码错误");
         }

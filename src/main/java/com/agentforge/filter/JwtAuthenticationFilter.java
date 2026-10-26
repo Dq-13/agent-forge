@@ -4,6 +4,8 @@ import com.agentforge.constant.SecurityConstants;
 import com.agentforge.security.LoginUser;
 import com.agentforge.service.TokenVersionService;
 import com.agentforge.utils.JwtUtils;
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.ExpiredJwtException;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -87,79 +89,87 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
         String token = authHeader.substring(7);
 
-        // ---------- 3. 登出黑名单检查 ----------
-        // JWT 是无状态的，服务端没法主动作废 token。
-        // 所以登出时把 token 写进 Redis 黑名单，key 的 TTL = token 剩余有效期，
-        // 这样记录会随 token 自然过期而自动清理，不会无限堆积。
+        // ---------- 3. 验签 + 过期校验（只解析一次）----------
         //
-        // ⚠️ 这一步必须在解析 token 之前 —— 已登出的 token 即使签名有效也要拒绝。
-        Boolean blacklisted = redisTemplate.hasKey("jwt:blacklist:" + token);
-        if (Boolean.TRUE.equals(blacklisted)) {
-            log.warn("使用了已登出的 token，uri={}", requestUri);
-            // ⚠️ 这里【不自己写响应体】，只是"不设置身份"然后放行。
-            //    后面 AuthorizationFilter 会判定为未认证，
-            //    统一由 SecurityConfig 的 authenticationEntryPoint 产出 401 JSON。
-            //    好处：401 的响应格式只有一处定义，不会出现两套。
-            filterChain.doFilter(request, response);
-            return;
-        }
-
-        // ---------- 4. 解析 token 并写入 SecurityContext ----------
+        // ⚠️ 顺序调整说明（相对早期实现）：
+        //    早期是先查 Redis 黑名单、再解析 token。
+        //    现在改成【先验签，再查黑名单】，理由是成本：
+        //      · 验签 = 本地 CPU 计算（几十微秒），便宜
+        //      · 查黑名单 = 一次 Redis 网络往返（0.2~1ms），贵
+        //    便宜的先做，非法 token（篡改、乱造、过期）在这一步就被挡掉，
+        //    不会再消耗一次 Redis 往返。攻击者灌垃圾 token 时省下的就是这笔开销。
+        //    这就是"短路求值"思想在过滤器里的应用。
+        //
+        // ⚠️ 另一个调整：早期用 isTokenExpired + getUserId + getUsername + getRole + getTokenVersion
+        //    各解析一次，同一个 token 被完整验签并解析了 5 遍。
+        //    现在只解析一次，取出 Claims 复用 —— 1 次 HMAC 计算、1 次 JSON 解析。
+        //
+        // ⚠️ 必须 try-catch：
+        //    签名不匹配（被篡改 / 密钥不对）→ SignatureException
+        //    格式非法（不是三段式）       → MalformedJwtException
+        //    token 已过期                → ExpiredJwtException（JJWT 在解析阶段就抛）
+        //    这些是正常的业务分支（401），不是服务器故障，绝不能冒出去变成 500。
         try {
-            // ⚠️ 这里可能抛异常：
-            // 签名不匹配（token 被篡改 / 密钥不对）
-            // 格式非法（不是三段式）
-            // token 已过期
-            // 所以必须 try-catch。绝不能把异常直接冒出去变成 500 ——
-            // token 有问题是一个正常的业务分支（401），不是服务器故障。
-            if (!jwtUtils.isTokenExpired(token)) {
-                Long userId = jwtUtils.getUserIdFromToken(token);
-                String username = jwtUtils.getUsernameFromToken(token);
-                String role = jwtUtils.getRoleFromToken(token);
+            Claims claims = jwtUtils.getClaimsFromToken(token);
 
-                // ---------- 4.1 校验令牌版本（改密码后旧 token 立即失效）----------
-                //
-                // ⚠️ 为什么要在验签之后再查一次库/缓存：
-                //    JWT 的签名只能证明「这个 token 是我签发的、没被改过」，
-                //    证明不了「它现在还有效」。改密码、强制下线这类操作
-                //    需要在服务端有"作废"的能力，而 JWT 本身不提供。
-                //    版本号就是最小的作废机制：token 里带 tv，库里存当前值，不相等即作废。
-                //
-                // ⚠️ 版本号取不到（用户被删）或 token 里没有 tv（功能上线前签发的老 token）
-                //    一律按"失效"处理 —— 宁要求重新登录，不放行可疑 token。
-                Integer tokenVersion = jwtUtils.getTokenVersionFromToken(token);
-                Integer currentVersion = tokenVersionService.currentVersion(userId);
+            // 能走到这里 = 签名有效 且 未过期
+            Long userId = claims.get("userId", Long.class);
+            String username = claims.getSubject();
+            String role = claims.get("role", String.class);
+            Integer tokenVersion = claims.get("tv", Integer.class);
 
-                if (tokenVersion == null || currentVersion == null
-                        || !currentVersion.equals(tokenVersion)) {
-                    log.warn("令牌版本已失效，不设置身份：uri={}, tokenVersion={}, currentVersion={}",
-                            requestUri, tokenVersion, currentVersion);
-                    // 不写 SecurityContext → 后面的 AuthorizationFilter 判定为未认证 → 401
-                } else {
-                    // 把身份信息封装成 LoginUser（UserDetails 实现），作为 principal。
-                    // "ROLE_" 前缀的拼接逻辑在 LoginUser 构造器里，这里不用关心。
-                    LoginUser loginUser = new LoginUser(userId, username, role);
-
-                    // 构造已认证的 Authentication 对象。
-                    // 三个部分的填充：
-                    //   principal   = loginUser（主体，Controller 靠它拿 userId）
-                    //   credentials = null（JWT 场景不需要密码）
-                    //   authorities = loginUser.getAuthorities()（权限列表，供 hasRole 判断）
-                    UsernamePasswordAuthenticationToken authentication =
-                            new UsernamePasswordAuthenticationToken(
-                                    loginUser, null, loginUser.getAuthorities());
-
-                    SecurityContextHolder.getContext().setAuthentication(authentication);
-                }
+            // ---------- 3.1 登出黑名单检查 ----------
+            // JWT 无状态，登出不能让签名失效 —— 所以要把 token 记进 Redis 黑名单。
+            // key 的 TTL = token 剩余有效期，记录会随 token 自然过期自动清理。
+            //
+            // ⚠️ 必须在验签之后：已登出的 token 签名依然有效，只有验签通过才值得花 Redis 去查。
+            Boolean blacklisted = redisTemplate.hasKey("jwt:blacklist:" + token);
+            if (Boolean.TRUE.equals(blacklisted)) {
+                log.warn("使用了已登出的 token，uri={}", requestUri);
+                // 不写 SecurityContext → 后续 AuthorizationFilter 判定未认证 → 401
+                filterChain.doFilter(request, response);
+                return;
             }
-            // 如果 isTokenExpired 返回 true，就不设置 Authentication。
-            // 放行后由 AuthorizationFilter 判定为「未认证」→ 401。
+
+            // ---------- 3.2 令牌版本校验（改密码后旧 token 立即失效）----------
+            //
+            // ⚠️ 为什么签名通过还要再查一次：
+            //    签名只能证明「这个 token 是我签发的、没被改过」，
+            //    证明不了「它现在还有效」。改密码、强制下线需要在服务端有"作废"能力，
+            //    JWT 本身不提供，版本号就是最小的作废机制。
+            //
+            // ⚠️ 版本号取不到（用户被逻辑删除）或 token 里没有 tv（本功能上线前签发的）：
+            //    一律按失效处理 —— 宁可要求重新登录，也不放行可疑 token。
+            Integer currentVersion = tokenVersionService.currentVersion(userId);
+
+            if (tokenVersion == null || currentVersion == null
+                    || !currentVersion.equals(tokenVersion)) {
+                log.warn("令牌版本已失效，不设置身份：uri={}, tokenVersion={}, currentVersion={}",
+                        requestUri, tokenVersion, currentVersion);
+            } else {
+                // 把身份信息封装成 LoginUser（UserDetails 实现），作为 principal。
+                // "ROLE_" 前缀的拼接在 LoginUser 构造器里，这里不用关心。
+                LoginUser loginUser = new LoginUser(userId, username, role);
+
+                // 构造已认证的 Authentication：
+                //   principal   = loginUser（Controller 靠它拿 userId）
+                //   credentials = null（JWT 场景不需要密码）
+                //   authorities = loginUser.getAuthorities()（供 hasRole 判断）
+                UsernamePasswordAuthenticationToken authentication =
+                        new UsernamePasswordAuthenticationToken(
+                                loginUser, null, loginUser.getAuthorities());
+
+                SecurityContextHolder.getContext().setAuthentication(authentication);
+            }
+        } catch (ExpiredJwtException e) {
+            // 单独区分"过期"与"无效"，日志才有排查价值
+            log.warn("token 已过期：uri={}, 过期时间={}", requestUri, e.getClaims().getExpiration());
+            SecurityContextHolder.clearContext();
         } catch (Exception e) {
-            // ⚠️ 绝不能不记日志就吞掉异常 —— 否则 token 有问题时排查无门。
-            // 这里用 warn 而不是 error：token 无效是常见的正常情况
-            // （比如 token 过期、用户手改过），不是系统故障。
-            // 用 error 会把日志刷满，真正的系统故障会被淹没。
-            log.warn("JWT 解析失败：uri={}, 原因={}", requestUri, e.getMessage());
+            // ⚠️ 绝不能不记日志就吞掉 —— 否则 token 有问题时排查无门。
+            // 用 warn 而不是 error：token 无效是常见的正常情况（过期、用户手改过），
+            // 不是系统故障。用 error 会把日志刷满，真正的故障反而被淹没。
+            log.warn("token 无效：uri={}, 原因={}", requestUri, e.getMessage());
             SecurityContextHolder.clearContext();
         }
 

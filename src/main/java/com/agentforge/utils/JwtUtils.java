@@ -1,8 +1,10 @@
 package com.agentforge.utils;
 
 import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.ExpiredJwtException;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
+import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -53,6 +55,28 @@ public class JwtUtils {
     private Long expiration;
 
     /**
+     * 启动时校验密钥长度。
+     * <p>
+     * ⚠️ 为什么必须有这一步：
+     * JJWT 会【根据密钥字节数自动推断算法】—— 32 字节 → HS256、64 字节 → HS512。
+     * 这意味着如果有人把密钥换成 32 个字符，算法会【静默降级】成 HS256，
+     * 服务照常启动、日志毫无异常、但安全强度已经变了。
+     * <p>
+     * 这类"不报错、只是变弱"的问题最难发现。所以宁可在启动时就失败，
+     * 也不允许运行在一个比预期弱的配置上 —— 与 {@code @Value} 不给默认值同一思路。
+     */
+    @PostConstruct
+    void validateSecret() {
+        int bytes = (secret == null) ? 0 : secret.getBytes(StandardCharsets.UTF_8).length;
+        if (bytes < 64) {
+            throw new IllegalStateException(
+                    "JWT_SECRET 长度不足：当前 " + bytes + " 字节，HS512 要求至少 64 字节。"
+                            + "请检查 .env 中的 JWT_SECRET（应为 64 个字符）。");
+        }
+        log.info("JWT 配置校验通过：密钥 {} 字节，签名算法 HS512", bytes);
+    }
+
+    /**
      * 把字符串密钥转成 HMAC-SHA 签名用的 SecretKey。
      * <p>
      * ⚠️ 算法由密钥【字节数】自动推断，不需要显式指定：
@@ -99,7 +123,10 @@ public class JwtUtils {
                 .claim("tv", version)           // 自定义声明：令牌版本号，用于改密码后作废旧 token
                 .issuedAt(now)                  // 标准声明 iat：签发时间
                 .expiration(expireDate)         // 标准声明 exp：过期时间
-                .signWith(getSigningKey())      // 用密钥签名（算法由 key 长度自动推断）
+                // ⚠️ 显式指定 HS512，不依赖"按密钥长度推断"：
+                //    隐式推断的风险是可被静默降级（密钥变短 → 算法变弱，且没有任何报错）。
+                //    显式指定后，密钥不足 64 字节会直接抛 WeakKeyException —— 启动即失败。
+                .signWith(getSigningKey(), Jwts.SIG.HS512)
                 .compact();                     // 压缩成最终字符串
     }
 
@@ -161,7 +188,20 @@ public class JwtUtils {
      * 判断 token 是否已过期
      */
     public Boolean isTokenExpired(String token) {
-        return getClaimsFromToken(token).getExpiration().before(new Date());
+        // ⚠️ 修正前的实现是：
+        //        return getClaimsFromToken(token).getExpiration().before(new Date());
+        //    它有一个语义陷阱 —— JJWT 在解析阶段就会校验 exp，
+        //    遇到过期 token 直接抛 ExpiredJwtException，那行 before() 根本执行不到。
+        //    结果是：这个方法【永远不会返回 true】，只会返回 false 或者抛异常。
+        //    叫 isTokenExpired 却在过期时抛异常，名字在说谎。
+        //
+        //    现在改成诚实语义：过期 → true；签名错/格式错 → 仍然抛异常（那不是"过期"，不该被吞）。
+        try {
+            getClaimsFromToken(token);      // 能解析成功 = 签名有效 且 未过期
+            return false;
+        } catch (ExpiredJwtException e) {
+            return true;
+        }
     }
 
     /**
