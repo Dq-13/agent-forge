@@ -89,6 +89,26 @@ public interface UserMapper extends BaseMapper<User> {
     User selectProfileById(@Param("id") Long id);
 
     /**
+     * 只查询"资料类"字段，供 /auth/me 使用。
+     * <p>
+     * ⚠️ 查出的列与 {@code UserInfoResponse} 的字段一一对应：
+     * {@code id / username / role / create_time}。不含 {@code password} ——
+     * 一个只读探针接口没有理由让密码哈希进入内存。
+     * <p>
+     * ⚠️ 手写 SQL 必须显式带 {@code deleted = 0}（注解 SQL 不受 @TableLogic 改写）。
+     * <p>
+     * ⚠️ 返回的是"部分字段"对象：只有查出来的列非 null。
+     * 不要拿它做 {@code updateById} —— 未查询的列会被当作 null 覆盖掉。
+     */
+    @Select("""
+            SELECT id, username, role, create_time
+              FROM user
+             WHERE id = #{id}
+               AND deleted = 0
+            """)
+    User selectInfoById(@Param("id") Long id);
+
+    /**
      * 只把令牌版本号 +1（用于"强制下线"这类场景，后续需要时使用）。
      */
     @Update("""

@@ -211,10 +211,19 @@ public class UserService {
     }
 
     /**
-     * 按 id 查询用户 —— 供 /auth/me 鉴权探针使用。
+     * 按 id 查询用户资料 —— 供 /auth/me 鉴权探针使用。
+     * <p>
+     * ⚠️ 为什么不用 {@code selectById}：
+     * 调用方只需要 {@code id / username / role / createTime}，
+     * 而 {@code selectById} 会把 {@code password} 哈希一起读出来 ——
+     * 一个只读探针接口没有任何理由让密码哈希进入内存。
+     * <p>
+     * ⚠️ 返回的 {@link User} 是"部分字段"对象（只有查出来的那几列为非 null），
+     * 不要拿它去做更新操作。这条约定必须写清楚，
+     * 否则将来有人在这里 set 一个字段再 updateById，会把其它列覆盖成 null。
      */
     public User getUserById(Long id) {
-        User user = userMapper.selectById(id);
+        User user = userMapper.selectInfoById(id);
         if (user == null) {
             throw new BusinessException(404, "用户不存在");
         }
