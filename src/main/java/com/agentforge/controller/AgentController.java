@@ -10,6 +10,7 @@ import com.agentforge.dto.MessageItem;
 import com.agentforge.security.LoginUser;
 import com.agentforge.service.ConversationArchiveService;
 import com.agentforge.service.ConversationQueryService;
+import com.agentforge.service.ConversationTombstoneService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -94,17 +95,20 @@ public class AgentController {
     private final ObjectMapper objectMapper;
     private final ConversationArchiveService archiveService;
     private final ConversationQueryService queryService;
+    private final ConversationTombstoneService tombstoneService;
 
     public AgentController(ChatClient chatClient,
                            ChatMemory chatMemory,
                            ObjectMapper objectMapper,
                            ConversationArchiveService archiveService,
-                           ConversationQueryService queryService) {
+                           ConversationQueryService queryService,
+                           ConversationTombstoneService tombstoneService) {
         this.chatClient = chatClient;
         this.chatMemory = chatMemory;
         this.objectMapper = objectMapper;
         this.archiveService = archiveService;
         this.queryService = queryService;
+        this.tombstoneService = tombstoneService;
     }
 
     // ==================== 同步对话 ====================
@@ -116,7 +120,7 @@ public class AgentController {
     @PostMapping("/chat")
     public Result<ChatReply> chat(@Valid @RequestBody ChatRequest request) {
         LoginUser loginUser = currentUser();
-        String conversationId = resolveConversationId(loginUser, request.getConversationId());
+        String conversationId = resolveActiveConversationId(loginUser, request.getConversationId());
 
         long startNanos = System.nanoTime();
         log.info("AI 对话请求：userId={}, conversationId={}, 消息长度={}",
@@ -191,7 +195,7 @@ public class AgentController {
     @PostMapping(value = "/chat/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter chatStream(@Valid @RequestBody ChatRequest request) {
         LoginUser loginUser = currentUser();
-        String conversationId = resolveConversationId(loginUser, request.getConversationId());
+        String conversationId = resolveActiveConversationId(loginUser, request.getConversationId());
 
         SseEmitter emitter = new SseEmitter(STREAM_TIMEOUT_MS);
 
@@ -341,8 +345,8 @@ public class AgentController {
 
         LoginUser loginUser = currentUser();
 
-        // 归属校验：前缀不是自己的直接 403
-        String resolved = resolveConversationId(loginUser, conversationId);
+        // 归属校验：前缀不是自己的直接 403；已删除的会话直接 404
+        String resolved = resolveActiveConversationId(loginUser, conversationId);
 
         PageResult<MessageItem> result = queryService.listMessages(resolved, page, size);
 
@@ -355,7 +359,7 @@ public class AgentController {
     // ==================== 会话清理 ====================
 
     /**
-     * 清空指定会话的记忆。
+     * 删除指定会话（归档 + 记忆）。
      * <p>
      * ⚠️ 为什么需要这个接口：
      * 记忆表 SPRING_AI_CHAT_MEMORY 只增不减。没有删除能力的话，
@@ -363,24 +367,69 @@ public class AgentController {
      * （虽然不传 conversationId 就能开新会话，但旧会话的数据仍然留在库里）。
      * <p>
      * ⚠️ 同样要校验归属：否则用户 A 可以删掉用户 B 的会话。
+     * <p>
+     * ⚠️ 执行顺序（两步不能颠倒）：
+     * 1）先删归档 conversation / message —— 在 {@code @Transactional} 里，失败自动回滚
+     * 2）再清记忆 SPRING_AI_CHAT_MEMORY —— 物理删除，删了回不来
+     * <p>
+     * 【不可回滚的操作放最后】。这样第一步失败时两边数据都还在（状态一致），
+     * 用户重试即可；如果反过来先清记忆，第一步失败就会留下
+     * "AI 忘了这个会话、但用户还能看到完整历史"的不一致状态。
+     * <p>
+     * ⚠️ 两步的失败策略不同，因为数据类型不同：
+     * <ul>
+     *   <li><b>归档 = 用户资产</b>：删错了永久丢失。所以失败【必须抛】，返回 500 让用户重试 ——
+     *       否则会话"删了又回来"，比报错更糟</li>
+     *   <li><b>记忆 = 可丢弃的窗口</b>：最多多留 20 条，后续会被窗口淘汰自然覆盖。
+     *       所以清除失败【只记日志】：用户的删除意图在第一步已经完成，
+     *       不该因为一个缓存清理动作让他看到"删除失败"</li>
+     * </ul>
+     * <p>
+     * ⚠️ 注意：第二步失败【没有回滚】—— 它不在事务里，而且此时第一步的事务已经提交。
+     * "可回滚"只在同一个事务边界内成立。所以不能靠"失败就回滚"达成一致，
+     * 只能靠"先可回滚、后不可回滚 + 次要操作容错"来保证最终状态合理。
      */
-    @Operation(summary = "清空会话记忆", description = "需要带 Authorization: Bearer <token>")
+    @Operation(summary = "删除会话（归档 + 记忆）", description = "需要带 Authorization: Bearer <token>")
     @DeleteMapping("/conversation/{conversationId}")
     public Result<Void> clearConversation(@PathVariable String conversationId) {
         LoginUser loginUser = currentUser();
-        // 复用同一套归属校验：前缀不是自己的直接 403
+        // 这里用【只校验前缀】的版本：删除接口必须幂等，
+        // 重复删除已删除的会话应返回成功，而不是 404。
         String resolved = resolveConversationId(loginUser, conversationId);
 
-        chatMemory.clear(resolved);
+        // ---------- 幂等：已经删过就直接返回成功 ----------
+        if (tombstoneService.isDeleted(resolved)) {
+            log.info("会话已删除，删除操作幂等返回：userId={}, conversationId={}",
+                    loginUser.getUserId(), resolved);
+            return Result.<Void>success(null);
+        }
 
-        // ⚠️ 归档表也要删，而且删除失败必须让整个请求失败（和"归档"相反）：
-        //    归档是附加能力，失败可吞；删除是用户的明确意图，
-        //    如果只清了模型的窗口、归档还留着，用户下次查历史会发现"删了又回来了"。
-        //    这里不加 try-catch —— 让异常抛出，事务回滚，返回 500 让用户重试。
+        // ---------- 第一步：删归档（用户资产，失败必须让用户知道）----------
+        // 不加 try-catch —— 让异常抛出，事务回滚，返回 500 让用户重试。
         archiveService.deleteConversation(resolved);
+        log.info("已删除会话归档：userId={}, conversationId={}", loginUser.getUserId(), resolved);
 
-        log.info("已删除会话（记忆 + 归档）：userId={}, conversationId={}",
-                loginUser.getUserId(), resolved);
+        // ---------- 第二步：清记忆（可丢弃的窗口，失败不影响结果）----------
+        try {
+            chatMemory.clear(resolved);
+            log.info("已清空会话记忆：conversationId={}", resolved);
+        } catch (Exception e) {
+            // 归档已经删成功，用户看到的历史确实没了，他的意图已满足。
+            // 记忆残留最多占 20 行，且下面会记墓碑 —— 那个 id 之后不会再被接受。
+            log.warn("清空会话记忆失败（归档已删除，不影响删除结果）：conversationId={}", resolved, e);
+        }
+
+        // ---------- 第三步：记墓碑，让这个 conversationId 彻底失效 ----------
+        // ⚠️ 这一步才是"删除"的最后一块：
+        //    只删数据不失效标识的话，只要还有人用这个 id，
+        //    残留的记忆就会被读出来传给模型 —— 用户以为删了，AI 还记得。
+        // ⚠️ 放在最后：它是纯 Redis 写，失败不该让用户以为"删除失败"，
+        //    所以同样吞掉异常（数据已经删了，墓碑丢了只会退化成旧行为）。
+        try {
+            tombstoneService.markDeleted(resolved);
+        } catch (Exception e) {
+            log.warn("记录会话墓碑失败（归档已删除，该 id 仍可能被访问）：conversationId={}", resolved, e);
+        }
 
         return Result.<Void>success(null);
     }
@@ -531,5 +580,36 @@ public class AgentController {
         }
 
         return requested;
+    }
+
+    /**
+     * 在 {@link #resolveConversationId} 的基础上，额外要求该会话【未被删除】。
+     * <p>
+     * ⚠️ 为什么要多这一层：
+     * 删除会话时，归档和记忆是两个独立存储、没有共同事务。
+     * 如果归档删成功、记忆清除失败，那 20 条消息会留在记忆表里。
+     * 而 {@code resolveConversationId} 只校验前缀 —— 只要有人继续用那个旧 id，
+     * 残留记忆就会被读出来传给模型：**用户以为删了，AI 还记得**。
+     * <p>
+     * ⚠️ 校验手段是 Redis 墓碑，不是查 conversation 表：
+     * 这层校验发生在【每个带 conversationId 的请求】上，查库太贵；
+     * 墓碑只有一次 GET，和黑名单、令牌版本号是同一套思路。
+     * <p>
+     * ⚠️ 新会话（requested 为空）不会走到墓碑校验 —— 那个 id 刚生成，不可能被删过。
+     * <p>
+     * ⚠️ 删除接口【不能】用这个方法：删除必须幂等，
+     * 重复删除一个已删除的会话应该返回成功，而不是 404。
+     */
+    private String resolveActiveConversationId(LoginUser loginUser, String requested) {
+        String resolved = resolveConversationId(loginUser, requested);
+
+        // 只有"沿用已有会话"的情况才需要判断墓碑
+        if (StringUtils.hasText(requested) && tombstoneService.isDeleted(resolved)) {
+            log.warn("拒绝访问已删除的会话：userId={}, conversationId={}",
+                    loginUser.getUserId(), resolved);
+            throw new BusinessException(404, "会话不存在或已删除");
+        }
+
+        return resolved;
     }
 }
