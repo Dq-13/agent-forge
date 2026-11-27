@@ -1,5 +1,6 @@
 package com.agentforge.service;
 
+import com.agentforge.common.LogMask;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
@@ -66,7 +67,7 @@ public class ConversationTombstoneService {
             return;
         }
         redis.opsForValue().set(buildKey(conversationId), "1", TOMBSTONE_TTL);
-        log.info("已记录会话墓碑：conversationId={}, TTL={}天", conversationId, TOMBSTONE_TTL.toDays());
+        log.info("已记录会话墓碑：conversationId={}, TTL={}天", LogMask.id(conversationId), TOMBSTONE_TTL.toDays());
     }
 
     /**

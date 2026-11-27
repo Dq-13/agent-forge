@@ -1,5 +1,6 @@
 package com.agentforge.controller;
 
+import com.agentforge.common.LogMask;
 import com.agentforge.common.BusinessException;
 import com.agentforge.common.PageResult;
 import com.agentforge.common.Result;
@@ -124,7 +125,7 @@ public class AgentController {
 
         long startNanos = System.nanoTime();
         log.info("AI 对话请求：userId={}, conversationId={}, 消息长度={}",
-                loginUser.getUserId(), conversationId, request.getMessage().length());
+                loginUser.getUserId(), LogMask.id(conversationId), request.getMessage().length());
 
         try {
             // ⚠️ 用 chatResponse() 而不是 content()：
@@ -150,7 +151,7 @@ public class AgentController {
 
             long costMs = (System.nanoTime() - startNanos) / 1_000_000;
             log.info("AI 对话完成：userId={}, conversationId={}, 耗时={}ms, 回答长度={}, token用量={}",
-                    loginUser.getUserId(), conversationId, costMs,
+                    loginUser.getUserId(), LogMask.id(conversationId), costMs,
                     answer == null ? 0 : answer.length(), usage);
 
             return Result.success(new ChatReply(conversationId, answer));
@@ -160,7 +161,7 @@ public class AgentController {
             // 避免把 5xx 服务端故障监控打脏。完整堆栈必须进日志。
             long costMs = (System.nanoTime() - startNanos) / 1_000_000;
             log.error("AI 对话失败：userId={}, conversationId={}, 耗时={}ms",
-                    loginUser.getUserId(), conversationId, costMs, e);
+                    loginUser.getUserId(), LogMask.id(conversationId), costMs, e);
             throw new BusinessException(503, "AI 服务暂时不可用，请稍后重试");
         }
     }
@@ -217,7 +218,7 @@ public class AgentController {
         try {
             emitter.send(SseEmitter.event().name(EVENT_META).data(conversationId));
         } catch (IOException e) {
-            log.warn("SSE 无法发送元信息，客户端可能已断开：conversationId={}", conversationId);
+            log.warn("SSE 无法发送元信息，客户端可能已断开：conversationId={}", LogMask.id(conversationId));
             emitter.completeWithError(e);
             return emitter;
         }
@@ -233,7 +234,7 @@ public class AgentController {
         StringBuilder accumulated = new StringBuilder();
 
         log.info("AI 流式对话开始：userId={}, conversationId={}, 消息长度={}",
-                loginUser.getUserId(), conversationId, request.getMessage().length());
+                loginUser.getUserId(), LogMask.id(conversationId), request.getMessage().length());
 
         Flux<String> contentFlux = chatClient.prompt()
                 .user(request.getMessage())
@@ -249,7 +250,7 @@ public class AgentController {
                     if (firstChunkNanos[0] == 0L) {
                         firstChunkNanos[0] = System.nanoTime();
                         log.info("AI 流式首字节到达：conversationId={}, 首字耗时={}ms",
-                                conversationId,
+                                LogMask.id(conversationId),
                                 (firstChunkNanos[0] - startNanos) / 1_000_000);
                     }
                     try {
@@ -266,7 +267,7 @@ public class AgentController {
                 // 出错
                 error -> {
                     log.error("AI 流式对话失败：conversationId={}, 耗时={}ms",
-                            conversationId,
+                            LogMask.id(conversationId),
                             (System.nanoTime() - startNanos) / 1_000_000, error);
                     // ⚠️ 出错时不写归档：
                     //    否则归档里会出现"一问半答"，用户回看时无法分辨是模型没说完
@@ -280,7 +281,7 @@ public class AgentController {
                             ? -1L
                             : (firstChunkNanos[0] - startNanos) / 1_000_000;
                     log.info("AI 流式对话完成：conversationId={}, 总耗时={}ms, 首字耗时={}ms, 回答长度={}",
-                            conversationId, costMs, firstMs, accumulated.length());
+                            LogMask.id(conversationId), costMs, firstMs, accumulated.length());
 
                     // ⚠️ token 用量传 null：流式接口用的是 .content()，
                     //    只拿得到文本，拿不到 Usage。要拿用量得改用 .chatResponse()
@@ -351,7 +352,7 @@ public class AgentController {
         PageResult<MessageItem> result = queryService.listMessages(resolved, page, size);
 
         log.debug("查询会话消息：userId={}, conversationId={}, total={}",
-                loginUser.getUserId(), resolved, result.getTotal());
+                loginUser.getUserId(), LogMask.id(resolved), result.getTotal());
 
         return Result.success(result);
     }
@@ -400,23 +401,23 @@ public class AgentController {
         // ---------- 幂等：已经删过就直接返回成功 ----------
         if (tombstoneService.isDeleted(resolved)) {
             log.info("会话已删除，删除操作幂等返回：userId={}, conversationId={}",
-                    loginUser.getUserId(), resolved);
+                    loginUser.getUserId(), LogMask.id(resolved));
             return Result.<Void>success(null);
         }
 
         // ---------- 第一步：删归档（用户资产，失败必须让用户知道）----------
         // 不加 try-catch —— 让异常抛出，事务回滚，返回 500 让用户重试。
         archiveService.deleteConversation(resolved);
-        log.info("已删除会话归档：userId={}, conversationId={}", loginUser.getUserId(), resolved);
+        log.info("已删除会话归档：userId={}, conversationId={}", loginUser.getUserId(), LogMask.id(resolved));
 
         // ---------- 第二步：清记忆（可丢弃的窗口，失败不影响结果）----------
         try {
             chatMemory.clear(resolved);
-            log.info("已清空会话记忆：conversationId={}", resolved);
+            log.info("已清空会话记忆：conversationId={}", LogMask.id(resolved));
         } catch (Exception e) {
             // 归档已经删成功，用户看到的历史确实没了，他的意图已满足。
             // 记忆残留最多占 20 行，且下面会记墓碑 —— 那个 id 之后不会再被接受。
-            log.warn("清空会话记忆失败（归档已删除，不影响删除结果）：conversationId={}", resolved, e);
+            log.warn("清空会话记忆失败（归档已删除，不影响删除结果）：conversationId={}", LogMask.id(resolved), e);
         }
 
         // ---------- 第三步：记墓碑，让这个 conversationId 彻底失效 ----------
@@ -428,7 +429,7 @@ public class AgentController {
         try {
             tombstoneService.markDeleted(resolved);
         } catch (Exception e) {
-            log.warn("记录会话墓碑失败（归档已删除，该 id 仍可能被访问）：conversationId={}", resolved, e);
+            log.warn("记录会话墓碑失败（归档已删除，该 id 仍可能被访问）：conversationId={}", LogMask.id(resolved), e);
         }
 
         return Result.<Void>success(null);
@@ -526,7 +527,7 @@ public class AgentController {
                     usage == null ? null : usage.totalTokens());
         } catch (Exception e) {
             log.error("对话归档失败（不影响本次回答）：conversationId={}, userId={}",
-                    conversationId, userId, e);
+                    LogMask.id(conversationId), userId, e);
         }
     }
 
@@ -541,7 +542,7 @@ public class AgentController {
         Disposable d = upstream.get();
         if (d != null && !d.isDisposed()) {
             d.dispose();
-            log.info("已停止上游模型订阅：conversationId={}, 原因={}", conversationId, reason);
+            log.info("已停止上游模型订阅：conversationId={}, 原因={}", LogMask.id(conversationId), reason);
         }
     }
 
@@ -575,7 +576,7 @@ public class AgentController {
 
         if (!requested.startsWith(prefix)) {
             log.warn("拒绝跨用户访问会话：userId={}, 请求的 conversationId={}",
-                    loginUser.getUserId(), requested);
+                    loginUser.getUserId(), LogMask.id(requested));
             throw new BusinessException(403, "无权访问该会话");
         }
 
@@ -606,7 +607,7 @@ public class AgentController {
         // 只有"沿用已有会话"的情况才需要判断墓碑
         if (StringUtils.hasText(requested) && tombstoneService.isDeleted(resolved)) {
             log.warn("拒绝访问已删除的会话：userId={}, conversationId={}",
-                    loginUser.getUserId(), resolved);
+                    loginUser.getUserId(), LogMask.id(resolved));
             throw new BusinessException(404, "会话不存在或已删除");
         }
 
